@@ -9,13 +9,16 @@ struct JANGHConfigurationPartition: Sendable {
     let contract: JANGHFormatContract
     let modelType: String
     let customModules: Set<String>
+    /// Routed projections in the source's native NVFP4 / MXFP8 encoding inside custom stacks (only when admitted).
+    /// The ordinary view skips them like the custom modules: the host architecture loads them itself.
+    let nativeModules: [String: JANGHNativeRoutedFormat]
     /// Both quantization aliases contain the same ordinary plan plus explicit skips.
     /// Unknown ordinary modes remain present for BaseConfiguration's strict decoder.
     let ordinaryConfiguration: Data
     /// Canonical root metadata consumed by the existing JANGH format validator.
     let customConfiguration: Data
 
-    init(configuration: Data, sidecar: Data? = nil) throws {
+    init(configuration: Data, sidecar: Data? = nil, nativeRoutedCandidates: Set<String> = []) throws {
         var root = try Self.object(configuration)
         guard let modelType = root["model_type"] as? String, !modelType.isEmpty else {
             throw Failure.invalid("missing model_type; no architecture alias is inferred")
@@ -193,6 +196,30 @@ struct JANGHConfigurationPartition: Sendable {
                     }
 
                 }
+            } else if modelType == "qwen4_moe" || modelType == "qwen4_exp" {
+                // Qwen4 JANGHT sidecar carries chat/reasoning/dflash2/calibration metadata;
+                // authoritative quantization, jangtq, and jangt headers live in config.json.
+                let version = other["format_version"]
+                let versionedSidecar = other["format"] as? String == "jangtq2"
+                    && (version as? Int == 2 || version as? String == "2.0")
+                guard versionedSidecar else {
+                    throw Failure.invalid("unsupported Qwen4 JANGH sidecar version")
+                }
+                if other["jangtq"] != nil {
+                    guard let declared = try Self.optionalObject(other, "jangtq") else {
+                        throw Failure.invalid("invalid Qwen4 sidecar JANGH header")
+                    }
+                    if let authoritative = header {
+                        guard try Self.encode(authoritative) == Self.encode(declared) else {
+                            throw Failure.invalid("conflicting config and sidecar JANGH headers")
+                        }
+                    } else {
+                        header = declared
+                    }
+                }
+                guard other["quantization"] == nil, other["quantization_config"] == nil else {
+                    throw Failure.invalid("sidecar quantization ownership is not supported")
+                }
             } else {
                 // Do not identify the format using the legacy label alone.
                 guard other["format"] as? String == "jangtq2",
@@ -223,7 +250,8 @@ struct JANGHConfigurationPartition: Sendable {
         canonical["quantization"] = plan
         canonical["quantization_config"] = plan
         let customConfiguration = try Self.encode(canonical)
-        let contract = try JANGHFormatContract(configuration: customConfiguration)
+        let contract = try JANGHFormatContract(
+            configuration: customConfiguration, nativeRoutedCandidates: nativeRoutedCandidates)
         let customModules = Set(contract.projections.keys).union(contract.trellis.keys)
         // This adapter admits only the checkpoint namespace audited for routed
         // JANGH banks. Other complete triples may be valid future formats, but
@@ -308,12 +336,14 @@ struct JANGHConfigurationPartition: Sendable {
         }
         var ordinary = plan
         for name in customModules { ordinary[name] = false }
+        for name in contract.native.keys { ordinary[name] = false }
         root["jangtq"] = header
         root["quantization"] = ordinary
         root["quantization_config"] = ordinary
         self.contract = contract
         self.modelType = modelType
         self.customModules = customModules
+        self.nativeModules = contract.native
         self.customConfiguration = customConfiguration
         self.ordinaryConfiguration = try Self.encode(root)
     }

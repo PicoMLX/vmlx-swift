@@ -476,10 +476,20 @@ final class Inkling2DynamicShortConv: Module {
 final class Inkling2RelLogits: Module {
     var proj: MLXArray
     let extent: Int
+    private var _projTBF16: MLXArray?
 
     init(dRel: Int, extent: Int) {
         proj = MLXArray.zeros([dRel, extent])
         self.extent = extent
+    }
+
+    func transposedBF16() -> MLXArray {
+        if let cached = _projTBF16, cached.dim(0) == proj.dim(1), cached.dim(1) == proj.dim(0) {
+            return cached
+        }
+        let t = MLX.contiguous(proj.T.asType(.bfloat16))
+        _projTBF16 = t
+        return t
     }
 }
 
@@ -755,6 +765,36 @@ final class Inkling2Attention: Module {
                 queries: q, keys: keys, values: values, scale: scale,
                 mask: .array(bias.asType(q.dtype)),
                 sinks: sinks.reshaped([nq]).asType(q.dtype))
+        } else if inklingUseKernels, B == 1, S <= 2048,
+            ProcessInfo.processInfo.environment["VMLX_INKLING2_PREFILL_ATTN"] != "0"
+        {
+            // Fused maskT folds -sink into the relative bias so stock hardware MMA FlashAttention
+            // runs with zero sinks and without copying K/V to prepend a zero key or materializing
+            // takeAlong/broadcast/where intermediates. Always handles all 40 sliding visits (S <= 2047).
+            let sinks2D = MLX.contiguous(sinks.reshaped([T, nq]).asType(q.dtype))
+            let mask = Inkling2VerifyKernels.maskT(
+                [
+                    MLX.contiguous(r.reshaped([T, nq, dRel])), relLogits.proj, sinks2D,
+                    MLXArray([
+                        Int32(S), Int32(seen), Int32(kStart), Int32(0), Int32(nq),
+                        Int32(window ?? 0),
+                    ]),
+                ],
+                template: [("NATIVE_SINKS", false)],
+                grid: (S, T, nq), threadGroup: (min(256, S), 1, 1),
+                outputShapes: [[nq, T, S]], outputDTypes: [q.dtype])[0]
+            out = MLXFast.scaledDotProductAttention(
+                queries: q, keys: keys, values: values, scale: scale,
+                mask: .array(mask.reshaped([1, nq, T, S])),
+                sinks: MLXArray.zeros([nq], dtype: q.dtype))
+        } else if inklingUseKernels,
+            ProcessInfo.processInfo.environment["VMLX_INKLING2_PREFILL_ATTN"] != "0",
+            let fused = Inkling2Kernels.prefillAttention(
+                q: q, k: keys, v: values, r: r, projT: relLogits.transposedBF16(),
+                sinks: sinks, seen: seen, kStart: kStart, window: window,
+                relExtent: relExtent, scale: scale)
+        {
+            out = fused
         } else {
             let qPos = MLXArray(Int32(seen) ..< Int32(seen + T))
             let kPos = MLXArray(Int32(kStart) ..< Int32(kStart + S))
@@ -957,6 +997,123 @@ final class Inkling2SwitchMLP: Module {
     }
 }
 
+/// A JANGHT layer's routed experts when some group is a trellis bank or one group stays native (Inkling-2-Mini
+/// JANGHT, 2026-11-23): the custom group(s) run the JANGT / JANGH kernels (`custom`, the model's softcapped
+/// activation), a native group runs exactly like `Inkling2SwitchMLP`'s (`gate_up_proj` row-interleaved gate/up, NVFP4
+/// per-expert factor applied by the activation / combine kernels). Native parameters load under `mixed_mlp.*`
+/// (`sanitize` renames this layer's `switch_mlp.*`); `custom` carries no parameters (mapped banks).
+final class Inkling2MixedExperts: Module {
+    @ModuleInfo(key: "gate_up_proj") var nativeGateUp: Inkling2NativeSwitchLinear?
+    @ModuleInfo(key: "down_proj") var nativeDown: Inkling2NativeSwitchLinear?
+    @ModuleInfo(key: "custom") var custom: JANGTRoutedExpertLayer
+    let inter: Int
+    let gateCap: Float
+    let upCap: Float
+    let caps: MLXArray
+
+    init(_ args: Inkling2LoopConfiguration, custom: JANGTRoutedExpertLayer, nativeGateUp: Bool, nativeDown: Bool) {
+        precondition(!(nativeGateUp && nativeDown), "an all-native layer runs Inkling2SwitchMLP")
+        let (H, I, E) = (args.hiddenSize, args.intermediateSize, args.nRoutedExperts)
+        _custom.wrappedValue = custom
+        if nativeGateUp {
+            _nativeGateUp.wrappedValue = Inkling2NativeSwitchLinear(inputDims: H, outputDims: 2 * I, experts: E)
+        }
+        if nativeDown {
+            _nativeDown.wrappedValue = Inkling2NativeSwitchLinear(inputDims: I, outputDims: H, experts: E)
+        }
+        inter = I
+        gateCap = args.mlpGateSoftcap
+        upCap = args.mlpUpSoftcap
+        caps = MLXArray([args.mlpGateSoftcap, args.mlpUpSoftcap])
+    }
+
+    /// `x` `[N, H]`, `inds` `[N, k]`, route weights `w` `[N, k]` fp32 -> `[N, H]` in `x`'s dtype: `sum_k expert_k(x) *
+    /// w_k`, fp32 accumulation. A float32 `x` keeps every custom group on its decode kernels (the batch-1 decode and
+    /// verify steps call this with their fp32 rows).
+    func callAsFunction(_ x: MLXArray, _ inds: MLXArray, _ w: MLXArray) -> MLXArray {
+        let ids = inds.asType(.uint32)
+        if let gateUp = nativeGateUp {
+            return custom.routedDown(nativeActivation(x, ids, gateUp), indices: ids, scores: w, outputDType: x.dtype)
+        }
+        if let down = nativeDown {
+            return nativeWeightedDown(custom.routedHidden(x, indices: ids), ids, w, down, dtype: x.dtype)
+        }
+        return custom.callRouted(x, indices: ids, scores: w)
+    }
+
+    /// Native gate/up + the softcapped activation: `[N * k, I]` fp32 in pair order (row-major (row, slot)).
+    private func nativeActivation(_ x: MLXArray, _ inds: MLXArray, _ gateUp: Inkling2NativeSwitchLinear) -> MLXArray {
+        let (N, k) = (inds.dim(0), inds.dim(1))
+        if inklingUseKernels, gateUp.isNVFP4, N <= 16,
+            inter % 16 == 0, x.dim(-1) % 16 == 0, gateUp.codes.dim(1) == 2 * inter,
+            ProcessInfo.processInfo.environment["VMLX_INKLING2_MLX_EXPERTS"] != "1"
+        {
+            return Inkling2DecodeKernels.nvfp4GateUpAct(
+                x32: x.asType(f32), inds: inds, gateUp: gateUp, caps: caps, topK: k)
+        }
+        var xs = x.asType(f32).reshaped([N, 1, 1, x.dim(-1)])
+        var idx = inds
+        var inverse: MLXArray? = nil
+        let doSort = inds.size >= 72
+        if doSort {
+            let flat = inds.flattened()
+            let order = MLX.argSort(flat)
+            inverse = MLX.argSort(order)
+            xs = xs.flattened(start: 0, end: -3)[order.floorDivide(k)]
+            idx = flat[order]
+        }
+        let gu = gateUp(xs, idx, sorted: doSort).reshaped([N * k, 2 * inter])
+        let gateScale = gateUp.isNVFP4 ? gateUp.expertScale : MLXArray.ones([gateUp.expertScale.dim(0)], dtype: f32)
+        var act: MLXArray
+        if inklingUseKernels {
+            act = Inkling2Kernels.moeActivation(
+                [gu, idx.flattened(), gateScale, caps],
+                grid: (inter, N * k, 1), threadGroup: (min(256, inter), 1, 1),
+                outputShapes: [[N * k, inter]], outputDTypes: [f32])[0]
+        } else {
+            let pair = (gu * gateScale[idx.flattened()].reshaped([N * k, 1])).reshaped([N * k, inter, 2])
+            let g = pair[.ellipsis, 0]
+            let u = pair[.ellipsis, 1]
+            act = softcap(g, gateCap) * MLX.sigmoid(g) * softcap(u, upCap)
+        }
+        if let inverse { act = act[inverse] }
+        return act
+    }
+
+    /// Native down over the custom gate/up's `hidden` `[N * k, I]` (pair order), weighted and summed in fp32.
+    private func nativeWeightedDown(
+        _ hidden: MLXArray, _ inds: MLXArray, _ w: MLXArray, _ down: Inkling2NativeSwitchLinear, dtype: DType
+    ) -> MLXArray {
+        let (N, k) = (inds.dim(0), inds.dim(1))
+        if inklingUseKernels, down.isNVFP4, N <= 16, (1 ... 16).contains(k),
+            inter % 16 == 0, down.codes.dim(1) % 16 == 0,
+            ProcessInfo.processInfo.environment["VMLX_INKLING2_MLX_EXPERTS"] != "1"
+        {
+            return Inkling2DecodeKernels.nvfp4DownWeighted(
+                act32: hidden.asType(f32).reshaped([N * k, inter]),
+                inds: inds, weights: w, down: down, outDType: dtype)
+        }
+        let doSort = inds.size >= 72
+        var y: MLXArray
+        if doSort {
+            let flat = inds.flattened()
+            let order = MLX.argSort(flat)
+            y = down(hidden[order].reshaped([N * k, 1, inter]), flat[order], sorted: true)[MLX.argSort(order)]
+        } else {
+            y = down(hidden.reshaped([N, k, 1, inter]), inds, sorted: false)
+        }
+        y = y.reshaped([N, k, y.dim(-1)])
+        let downScale = down.isNVFP4 ? down.expertScale : MLXArray.ones([down.expertScale.dim(0)], dtype: f32)
+        if inklingUseKernels {
+            return Inkling2Kernels.moeCombine(
+                [y, inds, downScale, w.asType(f32)], grid: (y.dim(-1), N, 1),
+                threadGroup: (256, 1, 1), outputShapes: [[N, y.dim(-1)]], outputDTypes: [dtype])[0]
+        }
+        y = y * downScale[inds].expandedDimensions(axis: -1)
+        return MLX.sum(y * w.asType(f32).expandedDimensions(axis: -1), axis: -2).asType(dtype)
+    }
+}
+
 final class Inkling2Router: Module {
     var weight: MLXArray
     @ParameterInfo(key: "e_score_correction_bias") var bias: MLXArray
@@ -1003,15 +1160,30 @@ final class Inkling2MoE: Module {
     /// A JANGH bundle's mapped codebook banks for this layer (no parameters: the generic loader never sees the
     /// `tq2_*` tensors). Gate/up run with Inkling's softcapped activation fused into the epilogue.
     @ModuleInfo(key: "jangh_experts") var janghExperts: JANGHRoutedExpertLayer?
+    /// A JANGHT layer with a trellis group or one native group (`Inkling2MixedExperts`).
+    @ModuleInfo(key: "mixed_mlp") var mixedExperts: Inkling2MixedExperts?
     /// `[mlp_gate_softcap, mlp_up_softcap]` fp32 (the batch-1 JANGH kernels' activation constants).
     let softcaps: MLXArray
 
-    init(_ args: Inkling2LoopConfiguration, jangh: JANGHRoutedExpertLayer? = nil) {
+    init(
+        _ args: Inkling2LoopConfiguration, jangh: JANGHRoutedExpertLayer? = nil,
+        mixed: JANGHModelPreparation.MixedRoutedLayer? = nil
+    ) {
         softcaps = MLXArray([args.mlpGateSoftcap, args.mlpUpSoftcap])
         _gate.wrappedValue = Inkling2Router(args)
-        if let jangh {
+        switch (jangh, mixed) {
+        case (let jangh?, _), (nil, .codebook(let jangh)?):
             _janghExperts.wrappedValue = jangh
-        } else {
+        case (nil, .custom(let layer)?):
+            _mixedExperts.wrappedValue = Inkling2MixedExperts(
+                args, custom: layer, nativeGateUp: false, nativeDown: false)
+        case (nil, .nativeGateUp(let layer, _)?):
+            _mixedExperts.wrappedValue = Inkling2MixedExperts(
+                args, custom: layer, nativeGateUp: true, nativeDown: false)
+        case (nil, .nativeDown(let layer, _)?):
+            _mixedExperts.wrappedValue = Inkling2MixedExperts(
+                args, custom: layer, nativeGateUp: false, nativeDown: true)
+        case (nil, nil):
             _switchMLP.wrappedValue = Inkling2SwitchMLP(args)
         }
     }
@@ -1024,6 +1196,9 @@ final class Inkling2MoE: Module {
             // Reference: (expert_out * weight_fp32) summed in fp32, cast to the input dtype.
             return janghExperts.callRouted(flat, indices: inds.asType(.uint32), scores: w)
                 .reshaped([B, T, H])
+        }
+        if let mixedExperts {
+            return mixedExperts(flat, inds, w).reshaped([B, T, H])
         }
         return switchMLP!(flat, inds, w).reshaped([B, T, H])
     }
@@ -1191,7 +1366,10 @@ final class Inkling2DecoderLayer: Module {
     private let attnNormBox = Inkling2DerivedBox()
     private let mlpNormBox = Inkling2DerivedBox()
 
-    init(_ args: Inkling2LoopConfiguration, index: Int, jangh: JANGHRoutedExpertLayer? = nil) {
+    init(
+        _ args: Inkling2LoopConfiguration, index: Int, jangh: JANGHRoutedExpertLayer? = nil,
+        mixed: JANGHModelPreparation.MixedRoutedLayer? = nil
+    ) {
         self.index = index
         isSliding = args.isSliding(index)
         isBlockBoundary = args.isBlockBoundary(index)
@@ -1206,7 +1384,7 @@ final class Inkling2DecoderLayer: Module {
         }
         _mlpInput.wrappedValue = Inkling2BlockAttentionResidual(hidden: H, queries: 1)
         _selfAttn.wrappedValue = Inkling2Attention(args, layer: index)
-        _mlp.wrappedValue = Inkling2MoE(args, jangh: jangh)
+        _mlp.wrappedValue = Inkling2MoE(args, jangh: jangh, mixed: mixed)
         let eps = args.rmsNormEps
         if isSliding {
             _inputLN.wrappedValue = Inkling2RMSNorm(H, eps: eps)
@@ -1367,20 +1545,27 @@ public final class Inkling2LoopModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "embed_norm") var embedNorm: Inkling2RMSNorm
     let layers: [Inkling2DecoderLayer]
+    let usesMixedRoutedExperts: Bool
     @ModuleInfo(key: "norm") var norm: Inkling2RMSNorm
     @ModuleInfo(key: "final_input") var finalInput: Inkling2BlockAttentionResidual
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageInput?
 
     /// fp32 ones: the weight of every unweighted RMSNorm (largest width used is `hidden`).
     let ones: MLXArray
+    public var loopCDConfiguration: LoopCDConfiguration
 
-    init(_ args: Inkling2LoopConfiguration, routedExperts: [Int: JANGHRoutedExpertLayer] = [:]) {
+    init(
+        _ args: Inkling2LoopConfiguration, routedExperts: [Int: JANGHRoutedExpertLayer] = [:],
+        mixedRoutedExperts: [Int: JANGHModelPreparation.MixedRoutedLayer] = [:]
+    ) {
         self.args = args
+        usesMixedRoutedExperts = !mixedRoutedExperts.isEmpty
+        loopCDConfiguration = LoopContrastiveDecoding.inkling2Configuration()
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
         _embedNorm.wrappedValue = Inkling2RMSNorm(args.hiddenSize, eps: args.rmsNormEps)
         layers = (0 ..< args.numHiddenLayers).map {
-            Inkling2DecoderLayer(args, index: $0, jangh: routedExperts[$0])
+            Inkling2DecoderLayer(args, index: $0, jangh: routedExperts[$0], mixed: mixedRoutedExperts[$0])
         }
         _norm.wrappedValue = Inkling2RMSNorm(args.hiddenSize, eps: args.rmsNormEps)
         _finalInput.wrappedValue = Inkling2BlockAttentionResidual(
@@ -1435,6 +1620,7 @@ public final class Inkling2LoopModelInner: Module {
             inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) > 1
             && ids.dim(1) <= 16 && !Inkling2Runtime.forceGeneralDecode
             && decodeSupported
+        let matchDecode = recorder != nil && usesMixedRoutedExperts
         let scalars = Inkling2StepScalars()
         func visit(_ layer: Int, _ pass: Int) -> Int {
             if layer < args.loopStart { return layer }
@@ -1443,6 +1629,9 @@ public final class Inkling2LoopModelInner: Module {
             }
             return layer + pass * args.numLoopLayers
         }
+        let asyncEvalStride = Int(ProcessInfo.processInfo.environment["VMLX_INKLING_ASYNC_EVAL_STRIDE"] ?? "") ?? 4
+        let totalVisits = args.numHiddenLayers + max(0, args.loopPasses - 1) * args.numLoopLayers
+        var visitCounter = 0
         func run(_ ids: Range<Int>, pass: Int, messages: MLXArray?) {
             for (j, i) in ids.enumerated() {
                 if let capture, capture.ids.contains(visit(i, pass)) {
@@ -1451,31 +1640,47 @@ public final class Inkling2LoopModelInner: Module {
                 if multiRow {
                     (h, stack) = layers[i].multiRowStep(
                         h, stack: stack, kv: kv(i, pass)!, conv: conv(i, pass)!, messages: messages,
-                        loopIndex: j, ones: ones, recorder: recorder)
-                    continue
-                }
-                if let recorder {
+                        loopIndex: j, ones: ones, recorder: recorder, matchDecode: matchDecode)
+                } else if let recorder {
                     let msgs = messages.map { $0[0..., 0..., (4 * j) ..< (4 * j + 4), 0...] }
                     (h, stack) = layers[i](
                         h, stack: stack, kv: kv(i, pass), conv: conv(i, pass), messages: msgs,
                         ones: ones, recorder: recorder)
-                    continue
-                }
-                if fastDecode {
+                } else if fastDecode {
                     (h, stack) = layers[i].decodeStep(
                         h, stack: stack, kv: kv(i, pass)!, conv: conv(i, pass)!, messages: messages,
                         loopIndex: j, ones: ones, scalars: scalars)
-                    continue
+                } else {
+                    let msgs = messages.map { $0[0..., 0..., (4 * j) ..< (4 * j + 4), 0...] }
+                    (h, stack) = layers[i](
+                        h, stack: stack, kv: kv(i, pass), conv: conv(i, pass), messages: msgs,
+                        ones: ones)
                 }
-                let msgs = messages.map { $0[0..., 0..., (4 * j) ..< (4 * j + 4), 0...] }
-                (h, stack) = layers[i](
-                    h, stack: stack, kv: kv(i, pass), conv: conv(i, pass), messages: msgs,
-                    ones: ones)
+                visitCounter += 1
+                if asyncEvalStride > 0 && (fastDecode || multiRow || recorder != nil)
+                    && visitCounter % asyncEvalStride == 0 && visitCounter < totalVisits
+                {
+                    if let stack {
+                        MLX.asyncEval(h, stack)
+                    } else {
+                        MLX.asyncEval(h)
+                    }
+                }
             }
         }
 
         let s0 = args.loopStart
         let s1 = args.loopEnd
+        let loopCD = loopCDConfiguration
+        let applyLoopCD: Float? = {
+            guard args.loopPasses > 1 else { return nil }
+            guard !loopCD.decodeOnly || ids.dim(1) <= 16 else { return nil }
+            if case .hidden(let strength) = loopCD.mode, strength > 0 {
+                return strength
+            }
+            return nil
+        }()
+        let refPass = min(max(0, loopCD.referencePass), max(0, args.loopPasses - 2))
         if args.loopPasses <= 1 {
             run(0 ..< args.numHiddenLayers, pass: 0, messages: nil)
         } else {
@@ -1484,6 +1689,9 @@ public final class Inkling2LoopModelInner: Module {
             let preStack = stack
             let nPre = preStack?.dim(2) ?? 0
             run(s0 ..< s1, pass: 0, messages: nil)
+            var refH: MLXArray? = (applyLoopCD != nil && refPass == 0) ? h : nil
+            var refStack: MLXArray? =
+                (applyLoopCD != nil && loopCD.contrastBlockStack && refPass == 0) ? stack : nil
             for p in 1 ..< args.loopPasses {
                 // Reference: previous_block_states = block_states[num_pre_loop_blocks + 1:]
                 // (+1 skips the pre-loop output the pass appended at its first boundary),
@@ -1495,6 +1703,20 @@ public final class Inkling2LoopModelInner: Module {
                 h = preH
                 stack = preStack
                 run(s0 ..< s1, pass: p, messages: messages)
+                if applyLoopCD != nil && p == refPass {
+                    refH = h
+                    if loopCD.contrastBlockStack {
+                        refStack = stack
+                    }
+                }
+            }
+            if let strength = applyLoopCD, let refH {
+                h = LoopContrastiveDecoding.blendHidden(
+                    final: h, reference: refH, strength: strength)
+                if loopCD.contrastBlockStack, let curStack = stack, let refStack {
+                    stack = LoopContrastiveDecoding.blendHidden(
+                        final: curStack, reference: refStack, strength: strength)
+                }
             }
             run(s1 ..< args.numHiddenLayers, pass: 0, messages: nil)
         }
@@ -1560,6 +1782,8 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
     public private(set) var hasDrafterWeights = false
     /// A dSpark verify in flight (set by the draft session around one target forward).
     var pendingVerify: Inkling2PendingVerify?
+    /// A DFlash 2 verify in flight (set when running under `NativeMTPVerifierStatePolicy` `input_capture`).
+    var dflash2ConvRecorder: Inkling2ConvRecorder?
 
     /// Tensors the generic loader must skip: a JANGH bundle's routed codebook banks (mapped by the preparation).
     let customTensorNames: Set<String>
@@ -1597,6 +1821,55 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
     }
 
+    /// A JANGHT bundle (per layer and projection group: codebook, trellis or native): `mixedRoutedExperts` keyed by
+    /// layer (a layer whose three projections are all native is absent and runs `Inkling2SwitchMLP`),
+    /// `nativeRoutedModules` the native projections, `excludedTensorNames` exactly the custom banks' tensors.
+    init(
+        _ args: Inkling2LoopConfiguration, mixedRoutedExperts: [Int: JANGHModelPreparation.MixedRoutedLayer],
+        nativeRoutedModules: [String: JANGHNativeRoutedFormat], excludedTensorNames: Set<String>
+    ) throws {
+        func fail(_ why: String) -> Error {
+            Inkling2LoopJANGHPreparation.PreparationError.invalid("Inkling-2 JANGHT: \(why)")
+        }
+        var custom = Set<String>()
+        for layer in 0 ..< args.numHiddenLayers {
+            let parent = "model.layers.\(layer).mlp.switch_mlp."
+            let gateUpNative = nativeRoutedModules[parent + "gate_proj"] != nil
+            guard gateUpNative == (nativeRoutedModules[parent + "up_proj"] != nil) else {
+                throw fail("layer \(layer) gate and up differ in format")
+            }
+            let downNative = nativeRoutedModules[parent + "down_proj"] != nil
+            let expected: (Bool, Bool)?
+            switch mixedRoutedExperts[layer] {
+            case nil: expected = nil
+            case .codebook?, .custom?: expected = (false, false)
+            case .nativeGateUp?: expected = (true, false)
+            case .nativeDown?: expected = (false, true)
+            }
+            if let expected {
+                guard expected == (gateUpNative, downNative) else {
+                    throw fail("layer \(layer) routed banks do not match its native projections")
+                }
+            } else {
+                guard gateUpNative, downNative else { throw fail("layer \(layer) has no routed experts") }
+            }
+            if !gateUpNative { custom.formUnion([parent + "gate_proj", parent + "up_proj"]) }
+            if !downNative { custom.insert(parent + "down_proj") }
+        }
+        guard Set(nativeRoutedModules.keys).isSubset(of: Set((0 ..< args.numHiddenLayers).flatMap { l in
+                ["gate_proj", "up_proj", "down_proj"].map { "model.layers.\(l).mlp.switch_mlp.\($0)" }
+            })),
+            JANGHModelPreparation.isCanonicalCustomExclusionSet(excludedTensorNames, customProjections: custom)
+        else { throw fail("loader exclusions are not exactly the custom banks") }
+        self.args = args
+        vocabularySize = args.vocabSize
+        customTensorNames = excludedTensorNames
+        model = Inkling2LoopModelInner(args, mixedRoutedExperts: mixedRoutedExperts)
+        if let d = args.dspark { _drafter.wrappedValue = Inkling2DSparkDrafter(d) }
+        if let v = args.vision { _vision.wrappedValue = Inkling2VisionModel(v) }
+        _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
+    }
+
     /// The per-slot cache state is path dependent and the forward is not batch aware.
     public var maximumSupportedDecodeBatchSize: Int? { 1 }
 
@@ -1619,8 +1892,43 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         return cache
     }
 
-    func logits(_ h: MLXArray) -> MLXArray {
-        var out = lmHead(h).asType(.float32)
+    func logits(_ h: MLXArray, matchDecode: Bool = false) -> MLXArray {
+        if h.ndim == 3, h.dim(0) == 1, (1 ... 16).contains(h.dim(1)),
+            let q = lmHead as? QuantizedLinear,
+            type(of: q) == QuantizedLinear.self, q.bias == nil,
+            q.mode == .affine, q.bits == 8, q.groupSize == 64, let biases = q.biases,
+            let fast = Inkling2Kernels.affine8G64MultiGemv(
+                h, weight: q.weight, scales: q.scales, biases: biases,
+                outDType: .float32,
+                softcap: args.finalLogitSoftcapping ?? 0,
+                outCols: args.unpaddedVocabSize ?? 0)
+        {
+            return fast
+        }
+        var out: MLXArray
+        if matchDecode, h.ndim == 3, h.dim(0) == 1, h.dim(1) > 1,
+            let q = lmHead as? QuantizedLinear,
+            type(of: q) == QuantizedLinear.self, q.bias == nil,
+            q.mode == .affine, let biases = q.biases, q.scales.dtype == h.dtype,
+            let fast = RowExactAffineQMV.project(
+                h[0], weight: q.weight, scales: q.scales, biases: biases,
+                groupSize: q.groupSize, bits: q.bits,
+                reference: { input in
+                    MLX.quantizedMM(
+                        input.expandedDimensions(axis: 1), q.weight.expandedDimensions(axis: 0),
+                        scales: q.scales.expandedDimensions(axis: 0),
+                        biases: biases.expandedDimensions(axis: 0),
+                        transpose: true, groupSize: q.groupSize, bits: q.bits, mode: .affine
+                    ).squeezed(axis: 1)
+                })
+        {
+            out = fast.expandedDimensions(axis: 0).asType(.float32)
+        } else if matchDecode, h.dim(1) > 1 {
+            return MLX.concatenated(
+                (0 ..< h.dim(1)).map { logits(h[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
+        } else {
+            out = lmHead(h).asType(.float32)
+        }
         if let cap = args.finalLogitSoftcapping, cap > 0 {
             out = softcap(out, cap)
         }
@@ -1631,7 +1939,9 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        logits(trunk(inputs, cache: cache))
+        let matchDecode = pendingVerify != nil && model.usesMixedRoutedExperts
+        let hidden = trunk(inputs, cache: cache)
+        return logits(hidden, matchDecode: matchDecode)
     }
 
     /// Chunked text prefill. Non-final chunks run the trunk only (no 200k-vocab logits); the
@@ -1647,8 +1957,10 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         // when every image is inside the restored cache prefix).
         let embeddings = try imageEmbeddings(ids: ids, image: input.image)
         let n = ids.dim(1)
-        let step = max(windowSize ?? 512, 1)
+        let requested = windowSize ?? 512
+        let step = max(requested == 512 && n > 512 ? 1024 : requested, 1)
         var offset = 0
+        var chunksRun = 0
         while n - offset > step {
             try Task.checkCancellation()
             _ = trunk(
@@ -1656,10 +1968,16 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
                 embeddings: embeddings?[0..., offset ..< (offset + step), 0...])
             MLX.eval(cache)
             offset += step
+            chunksRun += 1
             PrefillProgressReporter.reportCompletedUnits(offset)
-            MLX.Memory.clearCache()
+            if chunksRun % 4 == 0 {
+                MLX.Memory.clearCache()
+            }
         }
         let h = trunk(ids[0..., offset...], cache: cache, embeddings: embeddings?[0..., offset..., 0...])
+        if chunksRun > 0 {
+            MLX.Memory.clearCache()
+        }
         return .logits(LMOutput(logits: logits(h[0..., (h.dim(1) - 1)..., 0...])))
     }
 
@@ -1693,7 +2011,12 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
     public var preservesCheckpointParameterDTypes: Bool { true }
 
     /// Bumped only when the forward's arithmetic for persisted KV / conv state changes.
-    public var cacheComputationIdentity: String? { "inkling2_loop.v1" }
+    public var cacheComputationIdentity: String? {
+        if args.loopPasses > 1, let tag = model.loopCDConfiguration.cacheIdentityTag {
+            return "inkling2_loop.v1.\(tag)"
+        }
+        return "inkling2_loop.v1"
+    }
 
     // MARK: weights
 
@@ -1795,8 +2118,18 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
             }
             out[n] = v
         }
-        for (k, v) in Self.canonicalExperts(communityExperts) { out[k] = v }
+        for (k, v) in Self.canonicalExperts(communityExperts) { out[mixedExpertKey(k)] = v }
         return out
+    }
+
+    /// A JANGHT layer whose experts are `Inkling2MixedExperts` loads its native group under `mixed_mlp.*`.
+    private func mixedExpertKey(_ key: String) -> String {
+        let prefix = "model.layers."
+        guard key.hasPrefix(prefix), let infix = key.range(of: ".mlp.switch_mlp."),
+            let layer = Int(key[key.index(key.startIndex, offsetBy: prefix.count) ..< infix.lowerBound]),
+            layer >= 0, layer < model.layers.count, model.layers[layer].mlp.mixedExperts != nil
+        else { return key }
+        return key.replacingCharacters(in: infix, with: ".mlp.mixed_mlp.")
     }
 
     /// Parameter shapes of this (placeholder) module tree, keyed like `sanitize`'s output.
@@ -2268,4 +2601,94 @@ extension Inkling2LoopModel: LoRAModel {
 extension Inkling2LoopModel: ToolCallTurnStopTokenModel {
     /// `<|content_model_end_sampling|>` closes every assistant turn in the template, tool calls included.
     public var toolCallTurnStopTokenIds: Set<Int> { Set(args.eosTokenId ?? [200006]) }
+}
+
+extension Inkling2LoopModel: TokenEmbedderModel {
+    public func embed(_ tokenIds: MLXArray) -> MLXArray {
+        model.embed(tokenIds)
+    }
+
+    /// Raw un-softcapped logits sliced to `unpadded_vocab_size` (`200058`). DFlash 2 drafters
+    /// configured with `selector_softcap_mode: "after_correction"` apply `final_logit_softcapping`
+    /// after adding the selector edge scores, matching `incoai/Inkling-2-Mini-DFlash2`.
+    public func projectToLogits(_ hidden: MLXArray) -> MLXArray {
+        if hidden.ndim == 3, hidden.dim(0) == 1, (1 ... 16).contains(hidden.dim(1)),
+            let q = lmHead as? QuantizedLinear,
+            type(of: q) == QuantizedLinear.self, q.bias == nil,
+            q.mode == .affine, q.bits == 8, q.groupSize == 64, let biases = q.biases,
+            let fast = Inkling2Kernels.affine8G64MultiGemv(
+                hidden, weight: q.weight, scales: q.scales, biases: biases,
+                outDType: .float32,
+                softcap: 0,
+                outCols: args.unpaddedVocabSize ?? 0)
+        {
+            return fast
+        }
+        var out = lmHead(hidden)
+        if let u = args.unpaddedVocabSize, u < out.dim(-1) {
+            out = out[.ellipsis, ..<u]
+        }
+        return out
+    }
+
+    public var paddedVocabularySize: Int? { args.vocabSize }
+}
+
+extension Inkling2LoopModel: HiddenStateCaptureModel {
+    public var supportsCapturingPrefixCommitRecording: Bool { true }
+
+    public func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]?,
+        captureLayerIDs: Set<Int>
+    ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
+        callAsFunction(
+            inputs, cache: cache, captureLayerIDs: captureLayerIDs,
+            recordPrefixCommitStates: false)
+    }
+
+    public func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]?,
+        captureLayerIDs: Set<Int>,
+        recordPrefixCommitStates: Bool
+    ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
+        let isInputCaptureVerify =
+            NativeMTPVerifierStatePolicy.mode == .inputCapture && inputs.dim(1) > 1
+        let recorder: Inkling2ConvRecorder? = isInputCaptureVerify ? Inkling2ConvRecorder() : nil
+        dflash2ConvRecorder = recorder
+        let cap = captureLayerIDs.isEmpty ? nil : Inkling2Capture(ids: Array(captureLayerIDs).sorted())
+        let hidden = model.forward(
+            inputs, cache: cache, capture: cap, recorder: recorder)
+        let matchDecode = recorder != nil && model.usesMixedRoutedExperts
+        // DFlash 2 prefill (`recorder == nil`, multi-row) only consumes the final token's logits;
+        // slicing before the 201k-vocab `lm_head` + FP32 softcap skips (T-1) wasted vocab rows.
+        if recorder == nil, hidden.ndim == 3, hidden.dim(1) > 1 {
+            let lastRow = hidden[0..., (hidden.dim(1) - 1)..., 0...]
+            return (logits(lastRow, matchDecode: false), cap?.values ?? [:])
+        }
+        return (logits(hidden, matchDecode: matchDecode), cap?.values ?? [:])
+    }
+}
+
+extension Inkling2LoopModel: DFlash2VerifyRollbackModel {
+    public func commitVerifiedBlock(cache: [KVCache], acceptedInputs: Int) -> Bool {
+        guard let recorder = dflash2ConvRecorder else { return false }
+        recorder.rewind(keep: acceptedInputs)
+        dflash2ConvRecorder = nil
+        return true
+    }
+}
+
+extension Inkling2LoopModel: LaneQMMTargetPolicy {
+    /// Inkling-2-Mini runs its own fused `Inkling2Decode` / `RowExactAffineQMV` / JANGHT kernels.
+    public var laneQMMEnabled: Bool { false }
+    public var laneQMMTiled: Bool { false }
+    public var laneQMMUntiledMinRows: Int { Int.max }
+}
+
+extension Inkling2LoopModel: DFlash2WidthLadderPolicy {
+    public var dflash2WidthLadder: [Int] { [5, 8, 12] }
+    public var dflash2BoundsCostsByWiderRungs: Bool { true }
+    public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
 }

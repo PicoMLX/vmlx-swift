@@ -527,6 +527,8 @@ public enum ParserResolution {
         // the hy_v3-specific parser.
         return family == "hy_v3" || family.hasPrefix("hy_v3")
             || compactType.hasPrefix("hyv3") || compactType.hasPrefix("hy3")
+            || family == "hy_v4" || family.hasPrefix("hy_v4")
+            || compactType.hasPrefix("hyv4") || compactType.hasPrefix("hy4")
             || compactType.hasPrefix("hunyuan")
     }
 
@@ -747,6 +749,9 @@ public struct JangChatReasoning: Sendable, Equatable {
     /// needs that mode does not match rather than matching on part of it.
     public let modeKwargs: [String: [String: ReasoningCapability.TemplateValue]]?
     public let reasoningEffortTransport: String?
+    public let supportsDisabling: Bool?
+    public let offEffort: String?
+    public let reasoningEffortTemplateKey: String?
 
     public init(
         supported: Bool? = nil,
@@ -759,11 +764,17 @@ public struct JangChatReasoning: Sendable, Equatable {
         dropEarlierReasoning: Bool? = nil,
         templateFlag: String? = nil,
         modeKwargs: [String: [String: ReasoningCapability.TemplateValue]]? = nil,
-        reasoningEffortTransport: String? = nil
+        reasoningEffortTransport: String? = nil,
+        supportsDisabling: Bool? = nil,
+        offEffort: String? = nil,
+        reasoningEffortTemplateKey: String? = nil
     ) {
         self.templateFlag = templateFlag
         self.modeKwargs = modeKwargs
         self.reasoningEffortTransport = reasoningEffortTransport
+        self.supportsDisabling = supportsDisabling
+        self.offEffort = offEffort
+        self.reasoningEffortTemplateKey = reasoningEffortTemplateKey
         self.supported = supported
         self.modes = modes
         self.defaultMode = defaultMode
@@ -1738,12 +1749,18 @@ public struct JangLoader: Sendable {
     /// real-world snapshots: `TokenizersBackend` on Qwen-family VL
     /// models is functionally `Qwen2Tokenizer`.
     public static let defaultTokenizerClassSubstitutions: [String: String] = [
+        "ErnieChatTokenizer": "PreTrainedTokenizer",
         "TokenizersBackend": "Qwen2Tokenizer",
         // Kimi K2.x/K2.5/K2.6 bundles may ship a tiktoken.model plus a
         // generated tokenizer.json. swift-transformers does not register
         // TikTokenTokenizer as a class name, but the generated tokenizer
         // is a standard byte-level BPE tokenizer.
         "TikTokenTokenizer": "Qwen2Tokenizer",
+        // transformers 5 writes the Qwen3.5 class name into qwen3_5 /
+        // qwen3_5_moe exports (e.g. mlx-community Holo-3.1 and Holo4). Their
+        // tokenizer.json is the Qwen3.5 byte-level BPE that Qwen2Tokenizer
+        // bundles of the same family ship.
+        "Qwen3_5Tokenizer": "Qwen2Tokenizer",
     ]
 
     /// Name prefixes of the temp-directory shims written by
@@ -2130,7 +2147,10 @@ public struct JangLoader: Sendable {
                     dropEarlierReasoning: rDict["drop_earlier_reasoning"] as? Bool,
                     templateFlag: rDict["template_flag"] as? String,
                     modeKwargs: parseModeKwargs(rDict["mode_kwargs"]),
-                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String
+                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String,
+                    supportsDisabling: rDict["supports_disabling"] as? Bool,
+                    offEffort: rDict["off_effort"] as? String,
+                    reasoningEffortTemplateKey: rDict["reasoning_effort_template_key"] as? String
                 )
             } else if let rDict = topLevelReasoning {
                 // Raptor-era top-level `reasoning` block: `default` is
@@ -2159,7 +2179,10 @@ public struct JangLoader: Sendable {
                     reasoningEffortLevels: effortsDeclared
                         ? parseEffortLevels(rDict["supported_reasoning_efforts"])
                             ?? parseEffortLevels(rDict["efforts"]) : nil,
-                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String
+                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String,
+                    supportsDisabling: rDict["supports_disabling"] as? Bool,
+                    offEffort: rDict["off_effort"] as? String,
+                    reasoningEffortTemplateKey: rDict["reasoning_effort_template_key"] as? String
                 )
             } else {
                 reasoning = splitReasoning

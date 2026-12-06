@@ -666,6 +666,10 @@ struct Bench {
             try await runRippleTimingProbe(modelPath: modelPath)
             return
         }
+        if let ref = env["BENCH_INKLING2_FIXTURE_REF"], (env["BENCH_INKLING2_DSPARK_ITER"] ?? "0") != "1" {
+            try await runInkling2FixtureParity(modelPath: modelPath, refPath: ref)
+            return
+        }
         if (env["BENCH_INKLING2_DSPARK_ITER"] ?? "0") == "1" {
             try await runInkling2DSparkIteratorProbe(modelPath: modelPath)
             return
@@ -9059,6 +9063,12 @@ private func runPerfBenchBody(
                 params.enableCompiledBatchDecode = !useTokenIterator
                 params.compiledMaxCacheLength =
                     Int(env["BENCH_PERF_COMPILED_MAX_LEN"] ?? "4096") ?? 4096
+            }
+            if let dsparkPath = env["BENCH_PERF_DSPARK"], !dsparkPath.isEmpty {
+                let url = dsparkPath == "1"
+                    ? modelDir.appendingPathComponent("dspark", isDirectory: true)
+                    : URL(fileURLWithPath: dsparkPath)
+                params.draftStrategy = .dspark(drafterPath: url)
             }
             if let nativeMTPDepth = env["BENCH_PERF_NATIVE_MTP_DEPTH"].flatMap(Int.init) {
                 params.draftStrategy = .nativeMTP(depth: nativeMTPDepth)
