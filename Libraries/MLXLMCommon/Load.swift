@@ -497,6 +497,10 @@ public func loadWeights(
             }
             allShardURLs = selected
         }
+        if hadamardContract?.supportsPrismV2MTP == true {
+            let draftPath = PrismNativeMTP.sidecar(at: modelDirectory).standardizedFileURL.path
+            allShardURLs.removeAll { $0.standardizedFileURL.path == draftPath }
+        }
         // Detect mixed `model-NNNNN-of-MMMMM.safetensors` sets: parse
         // the trailing `MMMMM` total and group by it. >1 distinct total
         // means we're looking at multiple shard sets in one directory.
@@ -779,7 +783,25 @@ public func loadWeights(
     {
         metadata[key] = value
     }
+    let loadPrismMTP = loadPreservedMTP && hadamardContract?.supportsPrismV2MTP == true
+        && FileManager.default.fileExists(atPath: PrismNativeMTP.sidecar(at: modelDirectory).path)
+    if loadPrismMTP {
+        for (name, weight) in try PrismNativeMTP.load(at: modelDirectory, model: model) {
+            guard weights.updateValue(weight, forKey: name) == nil else {
+                throw JangLoaderError.invalidConfig("duplicate Prism MTP tensor: \(name)")
+            }
+        }
+    }
     weights = model.sanitize(weights: weights, metadata: metadata)
+
+    // The Prism v2 runtime expects FP16 inference even though its source norms
+    // and GDN parameters are stored in FP32. Keep transform signs in FP32 for
+    // the FWHT and preserve the packed UInt32 weights.
+    if hadamardContract?.supportsPrismV2MTP == true {
+        for (name, array) in weights where array.dtype == .float32 && !name.hasSuffix(".signs") {
+            weights[name] = array.asType(.float16)
+        }
+    }
 
     // JANGTQ native: load the signs/codebook sidecar into the runtime cache
     // before model.update() so TurboQuantSwitchGLU has everything it needs
@@ -824,6 +846,9 @@ public func loadWeights(
     // Safe for JANGTQ-native: infer only walks `.scales` keys, so it picks
     // up the affine 8-bit attention / embed / lm_head and ignores the
     // tq_packed expert projections.
+    let perLayerQuantization = loadPrismMTP
+        ? PrismNativeMTP.quantization(extending: perLayerQuantization)
+        : perLayerQuantization
     let effectivePerLayerQuantization: BaseConfiguration.PerLayerQuantization?
     if let jangConfig {
         // Prefer config.json's explicit `quantization.group_size` over
@@ -1085,6 +1110,11 @@ public func loadWeights(
         effectivePerLayerQuantization = inferred
     }
 
+    // Install any upstream FP8 / MXFP8 / MXFP4 / NVFP4 / mixed FP8+MXFP4 / FP8+NVFP4
+    // quantized tensors natively BEFORE the MLX affine quantization walk, so they run on
+    // native 1-byte/0.5-byte Apple Silicon / M5 NAX kernels with zero BF16 bloat.
+    let upstreamFPSummary = try UpstreamFPQuantization.install(into: model, weights: &weights)
+
     // Qwen4-exp declares BF16 compute in its bundle. Its F16 affine metadata
     // is converted to BF16 below and then runs through MLX's precompiled BF16
     // quantized kernels; the custom mixed-storage kernel remains diagnostic
@@ -1144,15 +1174,15 @@ public func loadWeights(
             let gs = resolvedQuantization.groupSize
             let b = resolvedQuantization.bits
             var mode = resolvedQuantization.mode
-            if weights[biasesKey] != nil && (mode == .mxfp4 || mode == .mxfp8) {
-                // MXFP kernels have no affine zero-point/bias companion. If a
-                // converter stamped the bundle as MXFP but emitted `.biases`,
+            if weights[biasesKey] != nil && (mode == .mxfp4 || mode == .mxfp8 || mode == .nvfp4 || mode == .fp8) {
+                // FP/microscaling kernels have no affine zero-point/bias companion. If a
+                // converter stamped the bundle as FP/MXFP but emitted `.biases`,
                 // the tensor payload is affine and must be loaded that way.
                 mode = .affine
             }
 
             let quantBiases =
-                (mode == .mxfp4 || mode == .mxfp8) ? nil : weights[biasesKey]
+                (mode == .mxfp4 || mode == .mxfp8 || mode == .nvfp4 || mode == .fp8) ? nil : weights[biasesKey]
 
             // Pre-quantized safetensors already provide `.weight` +
             // `.scales` (+ optional quant `.biases`). Build the quantized
@@ -1257,7 +1287,6 @@ public func loadWeights(
         let parameters = ModuleParameters.unflattened(weights)
         try model.update(parameters: parameters, verify: [.noUnusedKeys])
     }
-    try hadamardContract?.verifyLoaded(model: model)
 
     // `weights` is only a load/update staging dictionary. Drop it before
     // any post-load dtype materialization so quantized bundles do not keep
@@ -1288,18 +1317,22 @@ public func loadWeights(
         && (shouldPreserveGemma4JANGAffineMmapDtypes(modelDirectory: modelDirectory)
             || shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: modelDirectory)
             || shouldPreserveDeepseekV4PrestackedAffineMmapDtypes(modelDirectory: modelDirectory))
-    // Prism's ternary QAT contract stores exact F16 scales and F32 norms,
-    // state projections and signs. Preserve that contract independent of
-    // mmap; recasting it is not the stock Qwen/JANG dtype policy.
+    // The JANG Hadamard conversion preserves stored tensor dtypes. Prism v2
+    // bundles have already received their declared FP16 policy above.
     let materialiseBFloat16 =
         hadamardContract == nil
         && !model.preservesCheckpointParameterDTypes
         && !preserveJANGAffineDtypes
         && (!isJANGTQNative || autoJANGTQMmapBFloat16)
     if materialiseBFloat16 {
+        let protectedFP32Keys = upstreamFPSummary.protectedFloat32Keys
+            .union(UpstreamFPQuantization.protectedFloat32ParameterKeys(in: model))
         convertToBFloat16(
             model: model,
-            shouldSkip: isJANGTQNative ? isJANGTQParameterKey : { _ in false })
+            shouldSkip: { key in
+                if protectedFP32Keys.contains(key) { return true }
+                return isJANGTQNative ? isJANGTQParameterKey(key) : false
+            })
     }
     // Run the optional head codec after normal dtype materialisation. Its
     // embedding output must match the effective unconverted-head path, not
@@ -1349,9 +1382,15 @@ public func loadWeights(
 
     if let hadamardContract {
         try hadamardContract.verifyLoaded(model: model)
+        if let hadamardModel = model as? JangHadamardRuntimeModel {
+            hadamardModel.prepareHadamardProjectionGroups()
+        }
+        let dtypePolicy = hadamardContract.supportsPrismV2MTP
+            ? "parameter_dtype=float16"
+            : "stored_dtypes_preserved=true"
         LoadDiagnostics.write(Data(
             ("[Load] JANG Hadamard verified=\(hadamardContract.modulePaths.count) "
-                + "block=\(hadamardContract.blockSize) compute=float32 stored_dtypes_preserved=true\n").utf8))
+                + "block=\(hadamardContract.blockSize) compute=float32 \(dtypePolicy)\n").utf8))
     }
     // Always-on, one line per load: which dtype policy this load took and what
     // the parameters actually are afterwards. An f16-seeded activation stream
@@ -1531,6 +1570,7 @@ func shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: URL) -> Bool {
     let outerType = ((object["model_type"] as? String) ?? "").lowercased()
     let textType = ((textConfig?["model_type"] as? String) ?? "").lowercased()
     return outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text"
 }
 
 func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
@@ -1546,7 +1586,8 @@ func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
     let dtype = ((textConfig?["dtype"] as? String)
         ?? (object["dtype"] as? String)
         ?? "").lowercased()
-    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text")
+    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text")
         && ["bfloat16", "bf16"].contains(dtype)
 }
 
@@ -1600,7 +1641,7 @@ func requiresJANGTQMmapBFloat16(config object: [String: Any]) -> Bool {
     let config = (object["text_config"] as? [String: Any]) ?? object
     let modelType = ((config["model_type"] as? String) ?? (object["model_type"] as? String) ?? "")
         .lowercased()
-    if modelType == "nemotron_h" || modelType == "bailing_hybrid" {
+    if modelType == "nemotron_h" || modelType == "bailing_hybrid" || modelType == "bailing_moe_v3_vl" {
         return true
     }
     guard modelType == "qwen3_5_moe" || modelType == "qwen3_5_moe_text" else {

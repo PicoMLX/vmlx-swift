@@ -108,6 +108,7 @@ let mlxLMCommonSwiftSettings: [SwiftSetting] = {
 
     let linkerSettings: [LinkerSetting] = [
         .linkedFramework("Foundation"),
+        .linkedFramework("IOKit"),
         .linkedFramework("Metal"),
         .linkedFramework("Accelerate"),
     ]
@@ -291,7 +292,7 @@ let cmlx = Target.target(
         .headerSearchPath("json/single_include/nlohmann"),
         .headerSearchPath("mlx/mlx/distributed/jaccl/lib"),
         .headerSearchPath("fmt/include"),
-        .define("MLX_VERSION", to: "\"0.32.3\""),
+        .define("MLX_VERSION", to: "\"0.33.0\""),
     ],
     linkerSettings: linkerSettings
 )
@@ -324,6 +325,7 @@ let package = Package(
         .library(name: "MLXVLM", targets: ["MLXVLM"]),
         .library(name: "MLXEmbedders", targets: ["MLXEmbedders"]),
         .library(name: "RampartPII", targets: ["RampartPII"]),
+        .library(name: "AIguardPII", targets: ["AIguardPII"]),
         .library(name: "MLXHuggingFace", targets: ["MLXHuggingFace"]),
         .library(name: "BenchmarkHelpers", targets: ["BenchmarkHelpers"]),
         .library(name: "IntegrationTestHelpers", targets: ["IntegrationTestHelpers"]),
@@ -348,6 +350,7 @@ let package = Package(
         .executable(name: "Gemma4AudioSmoke", targets: ["Gemma4AudioSmoke"]),
         .executable(name: "DeepseekOCRSmoke", targets: ["DeepseekOCRSmoke"]),
         .executable(name: "RampartSmoke", targets: ["RampartSmoke"]),
+        .executable(name: "AIguardSmoke", targets: ["AIguardSmoke"]),
         .executable(name: "OmniAudioLatencyBench", targets: ["OmniAudioLatencyBench"]),
         .executable(name: "OmniAudioChunkStabilityBench", targets: ["OmniAudioChunkStabilityBench"]),
         .executable(name: "Qwen35TPProofRunner", targets: ["Qwen35TPProofRunner"]),
@@ -551,6 +554,11 @@ let package = Package(
             name: "RampartPII",
             dependencies: ["MLX", "MLXNN"],
             path: "Libraries/RampartPII"
+        ),
+        .target(
+            name: "AIguardPII",
+            dependencies: ["MLX", "MLXNN"],
+            path: "Libraries/AIguardPII"
         ),
         .target(
             name: "MLXDistributedCore",
@@ -766,6 +774,16 @@ let package = Package(
             path: "tools/RampartSmoke"
         ),
         .executableTarget(
+            name: "AIguardSmoke",
+            dependencies: ["AIguardPII", "MLX"],
+            path: "tools/AIguardSmoke"
+        ),
+        .testTarget(
+            name: "AIguardPIITests",
+            dependencies: ["AIguardPII", "RampartPII", "MLX", "MLXNN"],
+            path: "Tests/AIguardPIITests"
+        ),
+        .executableTarget(
             name: "OmniAudioLatencyBench",
             dependencies: [
                 "MLXLMCommon",
@@ -870,6 +888,7 @@ let package = Package(
             path: "Tests/MLXLMCommonFocusedTests",
             sources: [
                 "MultiRowDecodeAttentionTests.swift",
+                "FastGPUSamplerFocusedTests.swift",
                 "ProposalHeadStampTests.swift",
                 "DFlash2TreeAndTopKAcceptanceTests.swift",
                 "LaneQMMGroup128Tests.swift",

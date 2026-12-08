@@ -1826,7 +1826,7 @@ public final class LLMModelFactory: ModelFactory {
             throw ModelFactoryError.unsupportedModelType("glm5_next")
         }
         if let route = try? JSONDecoder.json5().decode(FactoryRoutingConfiguration.self, from: configData),
-            (route.model_type == "qwen4_exp" || route.model_type == "qwen3_5_moe"),
+            (route.model_type == "qwen4_exp" || route.model_type == "qwen4_moe" || route.model_type == "qwen3_5_moe"),
             JANGHModelPreparation.declaresCustomFormat(configuration: configData, sidecar: nil)
         {
             // Qwen routed JANGH bundles are admitted by the VLM factory, including text-only requests.
@@ -1867,6 +1867,17 @@ public final class LLMModelFactory: ModelFactory {
         let inklingJANGHPreparation = try Inkling2LoopJANGHPreparation.loadIfDeclared(
             directory: modelDirectory, configurationData: configData)
         if let inklingJANGHPreparation { configData = inklingJANGHPreparation.ordinaryConfiguration }
+        let ernieJANGHPreparation = try Ernie55JANGHPreparation.loadIfDeclared(
+            directory: modelDirectory, configurationData: configData)
+        if let ernieJANGHPreparation { configData = ernieJANGHPreparation.ordinaryConfiguration }
+        let ernieMXFP4Preparation = ernieJANGHPreparation == nil
+            ? try Ernie55MXFP4Preparation.loadIfDeclared(
+                directory: modelDirectory, configurationData: configData)
+            : nil
+        if let ernieMXFP4Preparation { configData = ernieMXFP4Preparation.ordinaryConfiguration }
+        let hyV4FlashPreparation = try HyV4FlashPreparation.loadIfDeclared(
+            directory: modelDirectory, configurationData: configData)
+        if let hyV4FlashPreparation { configData = hyV4FlashPreparation.ordinaryConfiguration }
 
         // JANGTQ: merge `weight_format`, `mxtq_bits`, `mxtq_seed` from
         // jang_config.json into config.json so per-type creator closures can
@@ -1875,7 +1886,7 @@ public final class LLMModelFactory: ModelFactory {
         // config.json — without this merge the factory never sees "mxtq" and
         // falls through to the standard non-TQ model path.
         let jangConfigURL = modelDirectory.appending(component: "jang_config.json")
-        if flintJANGHPreparation == nil, jangHPreparation == nil, k2JANGHPreparation == nil, ricursiveJANGHPreparation == nil, lfmJANGHPreparation == nil, nemotronJANGHPreparation == nil, dsv41JANGHPreparation == nil, miniMaxM3JANGHPreparation == nil, inklingJANGHPreparation == nil, let jangData = try? Data(contentsOf: jangConfigURL),
+        if flintJANGHPreparation == nil, jangHPreparation == nil, k2JANGHPreparation == nil, ricursiveJANGHPreparation == nil, lfmJANGHPreparation == nil, nemotronJANGHPreparation == nil, dsv41JANGHPreparation == nil, miniMaxM3JANGHPreparation == nil, inklingJANGHPreparation == nil, ernieJANGHPreparation == nil, ernieMXFP4Preparation == nil, hyV4FlashPreparation == nil, let jangData = try? Data(contentsOf: jangConfigURL),
             var configDict = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any],
             let jangDict = (try? JSONSerialization.jsonObject(with: jangData)) as? [String: Any]
         {
@@ -2075,7 +2086,7 @@ public final class LLMModelFactory: ModelFactory {
                 configData = merged
             }
         }
-        if flintJANGHPreparation == nil && jangHPreparation == nil && k2JANGHPreparation == nil && ricursiveJANGHPreparation == nil && lfmJANGHPreparation == nil && nemotronJANGHPreparation == nil && dsv41JANGHPreparation == nil && miniMaxM3JANGHPreparation == nil && inklingJANGHPreparation == nil {
+        if flintJANGHPreparation == nil && jangHPreparation == nil && k2JANGHPreparation == nil && ricursiveJANGHPreparation == nil && lfmJANGHPreparation == nil && nemotronJANGHPreparation == nil && dsv41JANGHPreparation == nil && miniMaxM3JANGHPreparation == nil && inklingJANGHPreparation == nil && ernieJANGHPreparation == nil && ernieMXFP4Preparation == nil && hyV4FlashPreparation == nil {
             configData = Self.mergeJANGTQSidecarStartupMetadata(
                 configData,
                 modelDirectory: modelDirectory)
@@ -2161,6 +2172,12 @@ public final class LLMModelFactory: ModelFactory {
                 model = try miniMaxM3JANGHPreparation.construct(requesting: configuration.requestedModalities)
             } else if let inklingJANGHPreparation {
                 model = try inklingJANGHPreparation.construct(requesting: configuration.requestedModalities)
+            } else if let ernieJANGHPreparation {
+                model = try ernieJANGHPreparation.construct(requesting: configuration.requestedModalities)
+            } else if let ernieMXFP4Preparation {
+                model = try ernieMXFP4Preparation.construct(requesting: configuration.requestedModalities)
+            } else if let hyV4FlashPreparation {
+                model = try hyV4FlashPreparation.construct(requesting: configuration.requestedModalities)
             } else {
                 model = try await typeRegistry.createModel(
                     configuration: configData, modelType: baseConfig.modelType,
@@ -2168,7 +2185,7 @@ public final class LLMModelFactory: ModelFactory {
             }
         } catch {
             // A rejected custom bank must never fall back to an ordinary model.
-            if flintJANGHPreparation != nil || jangHPreparation != nil || k2JANGHPreparation != nil || ricursiveJANGHPreparation != nil || lfmJANGHPreparation != nil || nemotronJANGHPreparation != nil || dsv41JANGHPreparation != nil || miniMaxM3JANGHPreparation != nil || inklingJANGHPreparation != nil { throw error }
+            if flintJANGHPreparation != nil || jangHPreparation != nil || k2JANGHPreparation != nil || ricursiveJANGHPreparation != nil || lfmJANGHPreparation != nil || nemotronJANGHPreparation != nil || dsv41JANGHPreparation != nil || miniMaxM3JANGHPreparation != nil || inklingJANGHPreparation != nil || ernieJANGHPreparation != nil || ernieMXFP4Preparation != nil || hyV4FlashPreparation != nil { throw error }
             // Top-level model_type failed (e.g. "mistral3" is a VLM type not in LLM registry,
             // or the config couldn't be decoded for that type).
             // Try text_config.model_type as fallback (e.g. "mistral4" text decoder).
@@ -2356,21 +2373,28 @@ public final class LLMModelFactory: ModelFactory {
         // bits) so JangLoader.inferPerLayerQuantization gets the correct
         // `knownGroupSize` even when jang_config.json doesn't carry quant
         // metadata (e.g. DSV4-Flash bundles ship `weight_format: "bf16"`).
-        try loadWeights(
-            modelDirectory: modelDirectory, model: model,
-            quantization: jangConfig != nil || flintJANGHPreparation != nil || jangHPreparation != nil || k2JANGHPreparation != nil || ricursiveJANGHPreparation != nil || lfmJANGHPreparation != nil || nemotronJANGHPreparation != nil || dsv41JANGHPreparation != nil
-                || miniMaxM3JANGHPreparation != nil || inklingJANGHPreparation != nil
-                ? baseConfig.quantizationContainer?.quantization : nil,
-            // 2026-04-28: pass perLayerQuantization through even when JANG;
-            // loadWeights treats config.json's explicit per-layer dict as
-            // declared evidence, then validates it against exact manifests,
-            // semantic widths, and packed tensor geometry.
-            perLayerQuantization: baseConfig.perLayerQuantization,
-            jangConfig: flintJANGHPreparation == nil && jangHPreparation == nil && k2JANGHPreparation == nil && ricursiveJANGHPreparation == nil && lfmJANGHPreparation == nil && nemotronJANGHPreparation == nil && dsv41JANGHPreparation == nil
-                && miniMaxM3JANGHPreparation == nil && inklingJANGHPreparation == nil ? jangConfig : nil,
-            loadPreservedMTP: loadNativeMTP)
+        let isErnie55Bundle = ernieJANGHPreparation != nil || ernieMXFP4Preparation != nil
+        if hyV4FlashPreparation == nil {
+            try loadWeights(
+                modelDirectory: modelDirectory, model: model,
+                quantization: isErnie55Bundle ? Ernie55Model.fp8Quantization : (jangConfig != nil || flintJANGHPreparation != nil || jangHPreparation != nil || k2JANGHPreparation != nil || ricursiveJANGHPreparation != nil || lfmJANGHPreparation != nil || nemotronJANGHPreparation != nil || dsv41JANGHPreparation != nil
+                    || miniMaxM3JANGHPreparation != nil || inklingJANGHPreparation != nil
+                    ? baseConfig.quantizationContainer?.quantization : nil),
+                // 2026-04-28: pass perLayerQuantization through even when JANG;
+                // loadWeights treats config.json's explicit per-layer dict as
+                // declared evidence, then validates it against exact manifests,
+                // semantic widths, and packed tensor geometry.
+                perLayerQuantization: !isErnie55Bundle ? baseConfig.perLayerQuantization : nil,
+                jangConfig: flintJANGHPreparation == nil && jangHPreparation == nil && k2JANGHPreparation == nil && ricursiveJANGHPreparation == nil && lfmJANGHPreparation == nil && nemotronJANGHPreparation == nil && dsv41JANGHPreparation == nil
+                    && miniMaxM3JANGHPreparation == nil && inklingJANGHPreparation == nil && !isErnie55Bundle ? jangConfig : nil,
+                loadPreservedMTP: loadNativeMTP)
+        }
 
-        let tokenizer = try await tokenizerTask
+        (model as? Ernie55Model)?.prepareDecode()
+
+        let loadedTokenizer = try await tokenizerTask
+        let tokenizer: any Tokenizer = isErnie55Bundle
+            ? Ernie55ChatTokenizer(base: loadedTokenizer) : loadedTokenizer
 
         let messageGenerator =
             if let model = model as? LLMModel {

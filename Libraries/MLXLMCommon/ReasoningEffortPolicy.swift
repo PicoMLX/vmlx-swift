@@ -345,6 +345,26 @@ public enum Hy3EffortPolicy: ReasoningEffortPolicy {
     }
 }
 
+/// Hy4-flash (`hy_v4_flash`). Template accepts ONLY `no_think` / `high` and defaults to `high`.
+public enum Hy4FlashEffortPolicy: ReasoningEffortPolicy {
+    public static func applies(to modelType: String?) -> Bool {
+        guard let t = modelType?.lowercased() else { return false }
+        return t == "hy_v4_flash" || t == "hy_v4" || t.hasPrefix("hy_v4_") || t.hasPrefix("hy4")
+    }
+    public static let templateKey = "reasoning_effort"
+    public static let efforts = ["high"]
+    public static let defaultEffort = "high"
+    public static let supportsDisabling = true
+    public static let offEffort: String? = "no_think"
+    public static func normalize(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "no_think", "none", "off": return "no_think"
+        case "high", "low", "minimal", "medium", "max", "xhigh", "ultra": return "high"
+        default: return nil
+        }
+    }
+}
+
 /// GLM-5.x (`glm5`, `glm5_next`). The control is a SYSTEM LINE, not a boolean, and the template
 /// states the whole contract on its first two lines:
 ///
@@ -400,15 +420,43 @@ public enum Glm5EffortPolicy: ReasoningEffortPolicy {
 
 // MARK: - Resolution
 
+/// ERNIE's native renderer defaults to high and disables thinking with enable_thinking=false.
+public enum Ernie55EffortPolicy: ReasoningEffortPolicy {
+    public static func applies(to modelType: String?) -> Bool { modelType == "ernie5_5_moe" }
+    public static let templateKey = "reasoning_effort"
+    public static let efforts = ["low", "medium", "high"]
+    public static let defaultEffort = "high"
+    public static let supportsDisabling = true
+    public static let offEffort: String? = nil
+}
+
+/// Qwen4 MoE (`qwen4_moe` / `qwen4_moe_text`, e.g. Qwen4-35B-A3B). Its chat template reads
+/// `reasoning_effort` in `('off', 'low', 'high', 'xhigh')` with default `'high'` and raises a
+/// template exception if `enable_thinking` contradicts `reasoning_effort`.
+public enum Qwen4MoeEffortPolicy: ReasoningEffortPolicy {
+    public static func applies(to modelType: String?) -> Bool {
+        guard let t = modelType?.lowercased() else { return false }
+        return t == "qwen4_moe" || t == "qwen4_moe_text"
+    }
+    public static let templateKey = "reasoning_effort"
+    public static let efforts = ["low", "high", "xhigh"]
+    public static let defaultEffort = "high"
+    public static let supportsDisabling = true
+    public static let offEffort: String? = "off"
+}
+
 public enum ReasoningCapabilityRegistry {
     /// Families with a declaration of their own. Order is irrelevant: `applies(to:)` is disjoint.
     public static let policies: [any ReasoningEffortPolicy.Type] = [
         GptOssReasoningPolicy.self,
+        Ernie55EffortPolicy.self,
+        Qwen4MoeEffortPolicy.self,
         MuseGlimmerReasoningPolicy.self,
         BailingReasoningPolicy.self,
         DeepseekV4EffortPolicy.self,
         DeepseekV41EffortPolicy.self,
         Hy3EffortPolicy.self,
+        Hy4FlashEffortPolicy.self,
         Glm5EffortPolicy.self,
     ]
 
@@ -562,6 +610,8 @@ extension ReasoningCapability {
                 // the read.
                 declaredDefault = reasoningCfg.defaultEffort ?? reasoningCfg.defaultMode
                     ?? chatCfg?.reasoningDefault
+                declaredSupportsDisabling = reasoningCfg.supportsDisabling
+                declaredOffEffort = reasoningCfg.offEffort
             }
         } else {
             if let values = chatCfg?.reasoningValues { efforts = values }
@@ -643,7 +693,7 @@ extension ReasoningCapability {
         // reads `reasoning_strength`, so a guess would be indistinguishable from a correct read
         // right up until it silently wasn't. A family policy still outranks this; it is consulted
         // first, inside `capability(...)`.
-        let inferredKey = templateEffortKey(in: template)
+        let inferredKey = reasoningCfg?.reasoningEffortTemplateKey ?? templateEffortKey(in: template)
 
         return ReasoningCapabilityRegistry.capability(
             modelType: modelType, declaredEfforts: efforts, declaredDefault: declaredDefault,
@@ -841,10 +891,18 @@ extension ReasoningCapability {
             return out
         }
         // Off as an effort VALUE means the template takes its whole instruction from that key.
+        // Always strip the opposing key (`enable_thinking` vs `templateKey`) so templates with
+        // strict conflict checks (e.g. Qwen4's `enable_thinking=true` + `reasoning_effort='off'`
+        // or `enable_thinking=false` + `reasoning_effort='high'`) never receive a contradicting pair.
         let offIsAnEffort = offEffort != nil && templateKey != nil
         if level == 0 {
-            if let offEffort, let templateKey { out[templateKey] = offEffort }
-            else { out["enable_thinking"] = false }
+            if let offEffort, let templateKey {
+                out[templateKey] = offEffort
+                out.removeValue(forKey: "enable_thinking")
+            } else {
+                out["enable_thinking"] = false
+                if let templateKey { out.removeValue(forKey: templateKey) }
+            }
             return out
         }
         if let templateKey, let name = effort(for: level) { out[templateKey] = name }
@@ -852,8 +910,13 @@ extension ReasoningCapability {
         // saying `enable_thinking = true` at it is noise a template may or may not understand. Nor
         // where off is an effort value: such a model was never told `enable_thinking = false`, its
         // contract is the effort key alone (Hunyuan 3's template ignores the boolean, Diplodocus's
-        // never reads it), and the Osaurus app sends that contract's kwargs and nothing besides.
-        if canDisableReasoning && !offIsAnEffort { out["enable_thinking"] = true }
+        // never reads it, Qwen4 raises on a stale `enable_thinking = false`), and the Osaurus app
+        // sends that contract's kwargs and nothing besides.
+        if offIsAnEffort {
+            out.removeValue(forKey: "enable_thinking")
+        } else if canDisableReasoning {
+            out["enable_thinking"] = true
+        }
         return out
     }
 

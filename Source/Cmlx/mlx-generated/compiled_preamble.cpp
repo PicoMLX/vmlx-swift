@@ -127,8 +127,8 @@ inline bool operator>(const complex64_t& a, const complex64_t& b) {
   return (a.real() > b.real()) || (a.real() == b.real() && a.imag() > b.imag());
 }
 inline complex64_t operator%(complex64_t a, complex64_t b) {
-  auto real = a.real() - (b.real() * static_cast<int64_t>(a.real() / b.real()));
-  auto imag = a.imag() - (b.imag() * static_cast<int64_t>(a.imag() / b.imag()));
+  auto real = std::fmod(a.real(), b.real());
+  auto imag = std::fmod(a.imag(), b.imag());
   if (real != 0 && ((real < 0) != (b.real() < 0)))
     real += b.real();
   if (imag != 0 && ((imag < 0) != (b.imag() < 0)))
@@ -267,6 +267,14 @@ template <typename T>
 Simd<T, 1> recip(Simd<T, 1> in) {
   return T(1.0) / in;
 }
+template <typename T>
+Simd<bool, 1> signbit(Simd<T, 1> in) {
+  if constexpr (std::is_same_v<T, float16_t> || std::is_same_v<T, bfloat16_t>) {
+    return std::signbit(static_cast<float>(in.value));
+  } else {
+    return std::signbit(in.value);
+  }
+}
 template <typename T> Simd<T, 1> operator!(Simd<T, 1> in) { return std::logical_not{}(in.value); }
 template <typename T> Simd<T, 1> acos(Simd<T, 1> in) { return std::acos(in.value); }
 template <typename T> Simd<T, 1> acosh(Simd<T, 1> in) { return std::acosh(in.value); }
@@ -392,6 +400,36 @@ Simd<T, 1> divide(Simd<T, 1> a_, Simd<T, 1> b_) {
   return a / b;
 }
 template <typename T>
+Simd<T, 1> floor_divide(Simd<T, 1> a_, Simd<T, 1> b_) {
+  T a = a_.value;
+  T b = b_.value;
+  if constexpr (std::is_integral_v<T>) {
+    if (b == 0) {
+      if constexpr (is_signed_v<T>) {
+        return a < 0 ? T(-1) : T(0);
+      } else {
+        return T(0);
+      }
+    }
+    if constexpr (is_signed_v<T>) {
+      if (a == std::numeric_limits<T>::min() && b == -1) {
+        return a;
+      }
+    }
+    T q = a / b;
+    if constexpr (is_signed_v<T>) {
+      if (a % b != 0 && ((a < 0) != (b < 0))) {
+        q -= 1;
+      }
+    }
+    return q;
+  } else if constexpr (is_complex<T>) {
+    return a / b;
+  } else {
+    return floor(divide(a_, b_));
+  }
+}
+template <typename T>
 Simd<T, 1> remainder(Simd<T, 1> a_, Simd<T, 1> b_) {
   T a = a_.value;
   T b = b_.value;
@@ -491,8 +529,14 @@ template <typename T> T prod(Simd<T, 1> x) { return x.value; }
 template <typename T> bool any(Simd<T, 1> x) { return x.value; }
 template <typename T> bool all(Simd<T, 1> x) { return x.value; }
 }
-
 namespace mlx::core::simd {
+template <typename To, typename From>
+inline To bit_cast(const From& from) {
+  static_assert(sizeof(To) == sizeof(From));
+  To to;
+  __builtin_memcpy(&to, &from, sizeof(To));
+  return to;
+}
 constexpr float inf = std::numeric_limits<float>::infinity();
 template <typename T, int N>
 Simd<T, N> exp(Simd<T, N> in) {
@@ -508,8 +552,9 @@ Simd<T, N> exp(Simd<T, N> in) {
     Simd<float, N> x_init = in;
     auto x = x_init * 1.442695f;
     Simd<float, N> ipart, fpart;
-    ipart = floor(x + 0.5);
-    fpart = x - ipart;
+    ipart = floor(x + 0.5f);
+    fpart = fma(x_init, Simd<float, N>(1.442695f), -ipart);
+    fpart = fma(x_init, Simd<float, N>(1.925963e-8f), fpart);
     x = 1.535336188319500e-4f;
     x = fma(x, fpart, 1.339887440266574e-3f);
     x = fma(x, fpart, 9.618437357674640e-3f);
@@ -517,9 +562,11 @@ Simd<T, N> exp(Simd<T, N> in) {
     x = fma(x, fpart, 2.402264791363012e-1f);
     x = fma(x, fpart, 6.931472028550421e-1f);
     x = fma(x, fpart, 1.000000000000000f);
-    Simd<float, N> magic = ipart + 12583039.0f;
-    auto epart = (*(Simd<uint32_t, N>*)&magic) << 23;
-    auto result = select(isnan(x_init), x_init, (*(Simd<float, N>*)&epart) * x);
+    auto ibits = bit_cast<Simd<uint32_t, N>>(ipart + 12582912.0f);
+    constexpr uint32_t bias = 127u - 0x4B400000u;
+    Simd<uint32_t, N> epart = (ibits + bias) << 23;
+    auto result =
+        select(isnan(x_init), x_init, bit_cast<Simd<float, N>>(epart) * x);
     result = select(x_init > 88.0f, Simd<float, N>(inf), result);
     result = select(x_init < -88.0f, Simd<float, N>(0), result);
     return Simd<T, N>(result);
@@ -606,16 +653,27 @@ Simd<T, N> erf(Simd<T, N> x) {
       out[i] = std::erf(x[i]);
     }
     return out;
+  } else {
+    Simd<float, N> a = x;
+    auto t = abs(a);
+    auto s = a * a;
+    auto p = fma(Simd<float, N>(-5.96761703e-4f), s, 4.99119423e-3f);
+    p = fma(p, s, -2.67681349e-2f);
+    p = fma(p, s, 1.12819925e-1f);
+    p = fma(p, s, -3.76125336e-1f);
+    p = fma(p, s, 1.28379166e-1f);
+    p = fma(p, a, a);
+    auto r = fma(Simd<float, N>(-1.72853470e-5f), t, 3.83197126e-4f);
+    auto u = fma(Simd<float, N>(-3.88396438e-3f), t, 2.42546219e-2f);
+    r = fma(r, s, u);
+    r = fma(r, t, -1.06777877e-1f);
+    r = fma(r, t, -6.34846687e-1f);
+    r = fma(r, t, -1.28717512e-1f);
+    r = fma(r, t, -t);
+    r = -expm1(r);
+    r = select(a < 0.0f, -r, r);
+    return Simd<T, N>(select(t > 0.927734375f, r, p));
   }
-  Simd<float, N> v = x;
-  auto t = recip(fma(Simd<float, N>(0.3275911f), abs(v), 1.0f));
-  auto r = fma(Simd<float, N>(1.061405429f), t, -1.453152027f);
-  r = fma(r, t, 1.421413741f);
-  r = fma(r, t, -0.284496736f);
-  r = fma(r, t, 0.254829592f);
-  auto e = -exp(-v * v);
-  auto result = Simd<T, N>(fma(e * t, r, 1.0f));
-  return select(x > 0, result, -result);
 }
 template <typename T, int N>
 Simd<T, N> erfinv(Simd<T, N> a_) {
@@ -730,6 +788,16 @@ struct Sign {
   }
   template <typename T> T operator()(T x) { return (*this)(Simd<T, 1>(x)).value; }
 };
+struct SignBit {
+  template <typename T>
+  bool operator()(T x) {
+    return simd::signbit(Simd<T, 1>(x)).value;
+  }
+  template <typename T, int N>
+  Simd<bool, N> operator()(Simd<T, N> x) {
+    return simd::signbit(x);
+  }
+};
 struct Square {
   template <int N, typename T>
   Simd<T, N> operator()(Simd<T, N> x) {
@@ -745,13 +813,28 @@ template <int N>
 Simd<uint32_t, N> fp32_to_bits(Simd<float, N> x) {
   return *(Simd<uint32_t, N>*)(&x);
 }
+template <int N>
+Simd<float, N> narrow_round_to_odd(Simd<double, N> x) {
+  Simd<float, N> f = x;
+  Simd<double, N> back = f;
+  auto bits = fp32_to_bits(f);
+  auto needs_fix = (back != x) && ((bits & 1u) == 0u);
+  auto overshot = abs(back) > abs(x);
+  auto fixed = select(overshot, bits - 1u, bits + 1u);
+  return fp32_from_bits(select(needs_fix, fixed, bits));
+}
 struct ToFP8 {
   template <typename T, int N>
   Simd<uint8_t, N> operator()(Simd<T, N> f) {
     uint32_t fp8_max = 543 << 21;
     auto denorm_mask = Simd<uint32_t, N>(141 << 23);
     Simd<uint32_t, N> f_bits;
-    Simd<float, N> f32 = f;
+    Simd<float, N> f32;
+    if constexpr (std::is_same_v<T, double>) {
+      f32 = narrow_round_to_odd(f);
+    } else {
+      f32 = f;
+    }
     f_bits = fp32_to_bits(f32);
     Simd<uint8_t, N> result = 0u;
     auto sign = f_bits & 0x80000000;
@@ -803,6 +886,7 @@ using namespace mlx::core::simd;
 struct Add { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator+(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct ArcTan2 { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return atan2(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct Divide { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return divide(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
+struct FloorDivide { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return floor_divide(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct Multiply { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator*(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct Subtract { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator-(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct LogicalAnd { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator&&(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };

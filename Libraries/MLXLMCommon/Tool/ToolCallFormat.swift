@@ -247,6 +247,9 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
     /// `<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{…}}<|end_message|>`.
     case inkling
 
+    /// ERNIE 5.5 invoke blocks.
+    case ernie55
+
     // MARK: - Factory Methods
 
     /// Whether this format wraps tool calls in literal control markers that
@@ -310,6 +313,8 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return ATEMToolCallParser()
         case .hunyuan:
             return HunyuanToolCallParser()
+        case .ernie55:
+            return Ernie55ToolCallParser()
         case .inkling:
             return InklingToolCallParser()
         }
@@ -380,6 +385,7 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         let normalized = normalizedAlias(type)
         let compact = compactAlias(type)
 
+        if type == "ernie5_5_moe" { return .ernie55 }
         if compact == "k2horizon" { return .k2Horizon }
 
         // Llama family (need secondary signal for Llama 3 vs 1/2).
@@ -507,8 +513,10 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .xmlFunction
         }
 
-        // Qwen3-Next family (qwen3_next, etc.)
-        if normalized.hasPrefix("qwen3_next") || compact.hasPrefix("qwen3next") {
+        // Qwen3-Next & Qwen4 families (qwen3_next, qwen4_moe, qwen4_exp, etc.)
+        if normalized.hasPrefix("qwen3_next") || compact.hasPrefix("qwen3next")
+            || normalized.hasPrefix("qwen4") || compact.hasPrefix("qwen4")
+        {
             return .xmlFunction
         }
 
@@ -590,8 +598,11 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .zayaXml
         }
 
-        // Tencent Hunyuan v3 / Hy3 uses its own XML-like tool wrapper.
-        if normalized == "hy_v3" || compact == "hyv3" || compact.hasPrefix("hy3") {
+        // Tencent Hunyuan v3 / Hy3 / Hy4-flash use the Hunyuan XML tool wrapper.
+        if normalized == "hy_v3" || compact == "hyv3" || compact.hasPrefix("hy3")
+            || normalized == "hy_v4" || normalized.hasPrefix("hy_v4_")
+            || compact.hasPrefix("hyv4") || compact.hasPrefix("hy4")
+        {
             return .hunyuan
         }
 
@@ -718,6 +729,10 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         if compact.hasPrefix("hy3")
             || normalized == "hy_v3"
             || normalized.hasPrefix("hy_v3_")
+            || compact.hasPrefix("hy4")
+            || compact.hasPrefix("hyv4")
+            || normalized == "hy_v4"
+            || normalized.hasPrefix("hy_v4_")
             || compact.hasPrefix("hunyuan")
         {
             return .hunyuan
@@ -727,7 +742,7 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         // Qwen 3.5 / 3.6 family — XML-style <tool_call>…</tool_call>
         // (vLLM ecosystem names `qwen3_coder` / `qwen3_coder_xml` aliased here).
         case "qwen", "qwen3", "qwen3_5", "qwen35", "qwen3_6", "qwen36",
-            "qwen3_coder", "qwen3_coder_xml":
+            "qwen3_coder", "qwen3_coder_xml", "qwen4", "qwen4_moe", "qwen4_exp":
             return .xmlFunction
         // StepFun Step 3.5 / 3.7 parser aliases. JANG
         // Step 3.7 VLM bundles stamp `tool_parser = "step3p5"` because the

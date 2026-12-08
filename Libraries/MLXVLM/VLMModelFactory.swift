@@ -114,7 +114,7 @@ public enum VLMTypeRegistry {
 
     /// The set of model type strings supported by the VLM factory.
     /// Use this to check if a model_type from config.json is a known VLM architecture.
-    public static let supportedModelTypes: Set<String> = Set(_creators.keys)
+    public static let supportedModelTypes: Set<String> = Set(_creators.keys).union([JangLoader.prismHadamardModelType])
 
     /// Shared instance with default model types.
     public static let shared: ModelTypeRegistry = .init(creators: _creators)
@@ -150,6 +150,7 @@ public enum VLMTypeRegistry {
             return try Qwen35(configuration, requesting: requesting)
         },
         "qwen4_exp": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
+        "qwen4_moe": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "muse_glimmer": createSelecting(MuseGlimmerConfiguration.self, MuseGlimmer.init(_:requesting:)),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
@@ -185,6 +186,8 @@ public enum VLMTypeRegistry {
         "NemotronH_Nano_Omni_Reasoning_V3":
             create(NemotronHOmniConfiguration.self, NemotronHOmni.init),
         "zaya1_vl": dispatchZaya1VL,
+        "bailing_moe_v3_vl": createSelecting(
+            BailingMoeV3VLConfiguration.self, BailingMoeV3VL.init(_:requesting:)),
     ]
 
     private static func dispatchZaya1VL(data: Data, requesting: Set<ModelRuntimeRequestModality>? = nil)
@@ -268,6 +271,7 @@ public enum VLMProcessorTypeRegistry {
             // LFM3-Audio's preprocessor_config.json (read first) has no processor_class.
             "lfm3_audio": "Lfm3AudioProcessor",
             "lfm3_omni": "Lfm3OmniProcessor",
+            "bailing_moe_v3_vl": "BailingMM2Processor",
         ]
         return processorTypeOverrides[modelType] ?? declaredProcessorType
     }
@@ -275,6 +279,8 @@ public enum VLMProcessorTypeRegistry {
     /// Shared instance with default processor types.
     #if canImport(CoreImage) && canImport(AVFoundation) && canImport(Accelerate)
     public static let shared: ProcessorTypeRegistry = .init(creators: [
+        "BailingMM2Processor": create(
+            Qwen3VLProcessorConfiguration.self, BailingMM2Processor.init),
         "MiMoV26Processor": { data, tokenizer in
             try MiMoV26Processor(JSONDecoder.json5().decode(MiMoV26ProcessorConfiguration.self, from: data), tokenizer: tokenizer)
         },
@@ -289,6 +295,8 @@ public enum VLMProcessorTypeRegistry {
         "Qwen2_5_VLProcessor": create(
             Qwen25VLProcessorConfiguration.self, Qwen25VLProcessor.init),
         "Qwen3VLProcessor": create(
+            Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
+        "Qwen4VLProcessor": create(
             Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
         "MiniCPMV47Processor": create(
             MiniCPMV47ProcessorConfiguration.self, MiniCPMV47Processor.init),
@@ -591,6 +599,16 @@ public final class VLMModelFactory: ModelFactory {
         if let qwen35MoEJANGHPreparation {
             configData = qwen35MoEJANGHPreparation.banks.ordinaryConfiguration
         }
+        let bailingV3JANGHPreparation =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil && qwen35JANGHPreparation == nil
+                && nemotronJANGHPreparation == nil && miniCPMJANGHPreparation == nil
+                && qwen35MoEJANGHPreparation == nil)
+            ? try BailingMoeV3VLJANGHPreparation.loadIfDeclared(
+                directory: modelDirectory, configurationData: configData)
+            : nil
+        if let bailingV3JANGHPreparation {
+            configData = bailingV3JANGHPreparation.banks.ordinaryConfiguration
+        }
         let baseConfig: BaseConfiguration
         do {
             baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
@@ -603,7 +621,8 @@ public final class VLMModelFactory: ModelFactory {
         // bundle's config.json reports `model_type: nemotron_h` (LLM only),
         // so we override the dispatch model_type here so the VLM factory
         // routes to NemotronHOmni instead of failing or hitting the LLM path.
-        var dispatchModelType = baseConfig.modelType
+        var dispatchModelType = baseConfig.modelType == JangLoader.prismHadamardModelType
+            ? "qwen3_5" : baseConfig.modelType
         let configOmniURL = modelDirectory.appending(component: "config_omni.json")
         if FileManager.default.fileExists(atPath: configOmniURL.path) {
             dispatchModelType = "NemotronH_Nano_Omni_Reasoning_V3"
@@ -619,6 +638,7 @@ public final class VLMModelFactory: ModelFactory {
         var mergedConfigData = configData
         let jangConfigURL = modelDirectory.appending(component: "jang_config.json")
         if jangHPreparation == nil, nemotronJANGHPreparation == nil, qwen35MoEJANGHPreparation == nil,
+            bailingV3JANGHPreparation == nil,
             FileManager.default.fileExists(atPath: jangConfigURL.path),
             let jangData = try? Data(contentsOf: jangConfigURL),
             let jangJSON = try? JSONSerialization.jsonObject(with: jangData)
@@ -787,15 +807,45 @@ public final class VLMModelFactory: ModelFactory {
             status: earlyMTPStatus)
         if !loadNativeMTP {
             mergedConfigData = try NativeMTPActivation.scrubInactiveMTPConfig(mergedConfigData)
+        } else if earlyMTPStatus?.configEvidence.contains(PrismNativeMTP.evidence) == true {
+            guard var outer = try JSONSerialization.jsonObject(with: mergedConfigData) as? [String: Any],
+                var text = outer["text_config"] as? [String: Any]
+            else { throw JangLoaderError.invalidConfig("Prism MTP requires Qwen3.5 text configuration") }
+            text["mtp_num_hidden_layers"] = 1
+            outer["text_config"] = text
+            // The source pack and its lossless JANG repacks share this draft ABI.
+            outer["model_type"] = JangLoader.prismHadamardModelType
+            mergedConfigData = try JSONSerialization.data(withJSONObject: outer)
         }
         // A qwen4_exp bundle whose vision tower has no processor file is constructed text-only.
         mergedConfigData = Qwen4ExpTextOnlyBundle.textOnlyConfiguration(
             mergedConfigData, modelDirectory: modelDirectory)
 
+        let bailingV3VLPreparation: BailingMoeV3VLPreparation? =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil
+                && qwen35JANGHPreparation == nil && nemotronJANGHPreparation == nil
+                && miniCPMJANGHPreparation == nil && qwen35MoEJANGHPreparation == nil
+                && bailingV3JANGHPreparation == nil)
+            ? try BailingMoeV3VLPreparation.loadIfDeclared(
+                directory: modelDirectory,
+                configurationData: configData,
+                includeMTP: loadNativeMTP)
+            : nil
+        if let bailingV3VLPreparation {
+            mergedConfigData = bailingV3VLPreparation.ordinaryConfiguration
+        }
+
         let model: LanguageModel
         do {
             if let jangHPreparation {
                 model = try jangHPreparation.construct(requesting: configuration.requestedModalities)
+            } else if let bailingV3JANGHPreparation {
+                model = try bailingV3JANGHPreparation.construct(
+                    includeMTP: loadNativeMTP,
+                    requesting: configuration.requestedModalities)
+            } else if let bailingV3VLPreparation {
+                model = try bailingV3VLPreparation.construct(
+                    requesting: configuration.requestedModalities)
             } else if let qwen4JANGHPreparation {
                 model = try qwen4JANGHPreparation.construct(
                     configurationData: mergedConfigData, requesting: configuration.requestedModalities)
@@ -958,12 +1008,12 @@ public final class VLMModelFactory: ModelFactory {
             // gs. Without it, MXFP4 omni fell back to `jangConfig.blockSize`'s
             // default 64 instead of the actual gs=32, mis-inferring layers
             // and causing mid-prefill rmsNorm shape traps.
-            quantization: (jangHPreparation != nil || jangConfig != nil)
+            quantization: (jangHPreparation != nil || bailingV3JANGHPreparation != nil || jangConfig != nil)
                 ? baseConfig.quantizationContainer?.quantization : nil,
             perLayerQuantization: baseConfig.perLayerQuantization,
             // Custom v2 banks already have an authoritative typed contract. Keep
             // their ordinary modes explicit, bypassing legacy JANG shape inference.
-            jangConfig: jangHPreparation == nil ? jangConfig : nil,
+            jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil) ? jangConfig : nil,
             loadPreservedMTP: loadNativeMTP)
         loadTiming.mark("weights")
 

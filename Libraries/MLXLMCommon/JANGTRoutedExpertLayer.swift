@@ -27,6 +27,16 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         case codebook(kernel: JANGHFusedGateUpKernel, prefill: JANGHPrefillKernel,
                       gate: JANGHMappedBanks.Projection, up: JANGHMappedBanks.Projection,
                       separate: SeparateCodebookPasses?)
+        /// A half layer (`Groups.downOnly`): the host runs gate/up (native projections) and calls `routedDown`.
+        case external
+    }
+
+    /// Which projection groups this layer owns. A half layer (Inkling-2-Mini JANGHT: one group kept in the source's
+    /// native NVFP4 / MXFP8 bytes, run by the model) exposes its group through `routedHidden` / `routedDown`.
+    public enum Groups: Sendable {
+        case gateUpAndDown
+        case gateUpOnly
+        case downOnly
     }
 
     /// Single-weight JANGH passes for a non-SiLU activation: decode QMVs rotating the raw input to H32 in F32 (the
@@ -40,6 +50,8 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     private enum Down {
         case trellis(JANGTProjection, signs: MLXArray)
         case codebook(kernel: JANGHWeightedDownKernel, prefill: JANGHPrefillKernel, bank: JANGHMappedBanks.Projection)
+        /// A half layer (`Groups.gateUpOnly`): the host runs down (a native projection) on `routedHidden`'s output.
+        case external
     }
 
     /// Routed (token, slot) pairs from which the expert-sorted prefill tiles run instead of the decode kernels.
@@ -74,7 +86,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     public let supplementalParameterCount: Int
 
     init(banks: JANGHMappedBanks, parentModule: String, hiddenSize: Int, intermediateSize: Int,
-         activationLimit: Float?, activation: JANGTActivation = .silu) throws {
+         activationLimit: Float?, activation: JANGTActivation = .silu, groups: Groups = .gateUpAndDown) throws {
         if let activationLimit, !activationLimit.isFinite || activationLimit <= 0 {
             throw JANGHFormatContract.ValidationError.invalid("invalid JANGT activation limit")
         }
@@ -93,7 +105,9 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         }
 
         let downIsTrellis = contract.trellis[downName] != nil
-        if contract.trellis[gateName] != nil {
+        if groups == .downOnly {
+            gateUp = .external
+        } else if contract.trellis[gateName] != nil {
             let gate = try banks.trellisProjection(gateName), up = try banks.trellisProjection(upName)
             guard gate.inputs == hiddenSize, gate.outputs == intermediateSize, up.inputs == hiddenSize,
                 up.outputs == intermediateSize, up.experts == gate.experts, up.k == gate.k
@@ -113,22 +127,21 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             count(up)
         } else {
             let gate = try banks.projection(gateName), up = try banks.projection(upName)
-            // This layer only exists when some group is trellis: a JANGH gate/up here always feeds a trellis down,
-            // whose input is the raw (unrotated) activation.
+            // This layer only exists when some group is trellis or native: a JANGH gate/up here always feeds a trellis
+            // or native down, whose input is the raw (unrotated) activation.
             gateUp = .codebook(
                 kernel: try JANGHFusedGateUpKernel(contract: contract, gateModule: gateName, upModule: upName,
-                                                   outputRotation: .none),
-                prefill: try JANGHPrefillKernel(contract: contract, module: gateName, upModule: upName),
+                                                   outputRotation: .none, activation: activation),
+                prefill: try JANGHPrefillKernel(contract: contract, module: gateName, upModule: upName,
+                                                activation: activation),
                 gate: gate, up: up,
-                separate: activation == .silu ? nil : SeparateCodebookPasses(
-                    gateDecode: try JANGHProjectionKernel(contract: contract, module: gateName,
-                                                          fuseFloatRotation: true),
-                    upDecode: try JANGHProjectionKernel(contract: contract, module: upName, fuseFloatRotation: true),
-                    upPrefill: try JANGHPrefillKernel(contract: contract, module: upName)))
+                separate: nil)
             count(gate, inputs: hiddenSize)
             count(up, inputs: hiddenSize)
         }
-        if downIsTrellis {
+        if groups == .gateUpOnly {
+            down = .external
+        } else if downIsTrellis {
             let d = try banks.trellisProjection(downName)
             guard d.inputs == intermediateSize, d.outputs == hiddenSize else {
                 throw JANGHFormatContract.ValidationError.invalid("JANGT down geometry mismatch")
@@ -151,6 +164,72 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         self.activation = activation
         supplementalWeightBytes = bytes
         supplementalParameterCount = params
+        super.init()
+    }
+
+    /// A pure codebook (JANGH `jangtq2`) layer from in-memory tensors (e.g., ERNIE 5.5 DSpark draft layers).
+    public init(
+        codebookBits bits: Int, rotation: String, alpha: Double, beta: Double,
+        gatePacked: MLXArray, gateScales: MLXArray,
+        upPacked: MLXArray, upScales: MLXArray,
+        downPacked: MLXArray, downScales: MLXArray,
+        hiddenSize: Int, intermediateSize: Int, activationLimit: Float?,
+        activation: JANGTActivation = .silu
+    ) throws {
+        if let activationLimit, !activationLimit.isFinite || activationLimit <= 0 {
+            throw JANGHFormatContract.ValidationError.invalid("invalid JANGH activation limit")
+        }
+        let levelCount = 1 << bits
+        let levels = (0 ..< levelCount).map { index -> Double in
+            let u = Double(index) - Double(levelCount - 1) / 2
+            return Double(Float(u * (alpha + beta * u * u)))
+        }
+        let contractJSON: [String: Any] = [
+            "jangtq": [
+                "version": 2,
+                "packing": "lsb-bitstream",
+                "scale_dtype": "float16",
+                "codebook_family": "odd-cubic",
+                "rotation": rotation,
+                "codebooks": [
+                    String(bits): ["alpha": alpha, "beta": beta, "levels": levels]
+                ],
+            ],
+            "quantization": [
+                "draft.gate_proj": ["mode": "jangtq2", "bits": bits, "rotation": rotation],
+                "draft.up_proj": ["mode": "jangtq2", "bits": bits, "rotation": rotation],
+                "draft.down_proj": ["mode": "jangtq2", "bits": bits, "rotation": rotation],
+            ],
+        ]
+        let contract = try JANGHFormatContract(
+            configuration: try JSONSerialization.data(withJSONObject: contractJSON))
+        let gPacked = contiguous(gatePacked), gScales = contiguous(gateScales)
+        let uPacked = contiguous(upPacked), uScales = contiguous(upScales)
+        let dPacked = contiguous(downPacked), dScales = contiguous(downScales)
+        eval(gPacked, gScales, uPacked, uScales, dPacked, dScales)
+        let gateBank = JANGHMappedBanks.Projection(packed: gPacked, scales: gScales)
+        let upBank = JANGHMappedBanks.Projection(packed: uPacked, scales: uScales)
+        let downBank = JANGHMappedBanks.Projection(packed: dPacked, scales: dScales)
+        gateUp = .codebook(
+            kernel: try JANGHFusedGateUpKernel(
+                contract: contract, gateModule: "draft.gate_proj", upModule: "draft.up_proj",
+                outputRotation: .none, activation: activation),
+            prefill: try JANGHPrefillKernel(
+                contract: contract, module: "draft.gate_proj", upModule: "draft.up_proj",
+                activation: activation),
+            gate: gateBank, up: upBank, separate: nil)
+        down = .codebook(
+            kernel: try JANGHWeightedDownKernel(contract: contract, module: "draft.down_proj"),
+            prefill: try JANGHPrefillKernel(contract: contract, module: "draft.down_proj"),
+            bank: downBank)
+        self.hiddenSize = hiddenSize
+        self.intermediateSize = intermediateSize
+        self.limit = activationLimit ?? 0
+        self.activation = activation
+        supplementalWeightBytes = gatePacked.nbytes + gateScales.nbytes
+            + upPacked.nbytes + upScales.nbytes + downPacked.nbytes + downScales.nbytes
+        supplementalParameterCount = gateScales.size * hiddenSize
+            + upScales.size * hiddenSize + downScales.size * intermediateSize
         super.init()
     }
 
@@ -286,12 +365,13 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             return JANGTFastDecode.routed(x, ids: ids, weights: weights, t).asType(input.dtype).reshaped(input.shape)
         }
         do {
+            let slotFastest = x.dim(0) > 1
             let hidden: MLXArray
             switch gateUp {
             case .trellis(let gate, let up, let signs):
                 hidden = JANGTKernels.gateUp(
                     xr: JANGTKernels.rotateRows(x, signs: signs), x: x, indices: ids, gate: gate, up: up,
-                    limit: limit, activation: activation, outputDType: .float32)
+                    limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
             case .codebook(_, _, let gate, let up, let separate?):
                 let g = try separate.gateDecode.project(x, packed: gate.packed, scales: gate.scales, indices: ids)
                 let u = try separate.upDecode.project(x, packed: up.packed, scales: up.scales, indices: ids)
@@ -299,20 +379,27 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             case .codebook(let kernel, _, let gate, let up, nil):
                 hidden = try kernel.activatePreparedInput(
                     kernel.prepareInputForFusedDecode(x), gatePacked: gate.packed, gateScales: gate.scales,
-                    upPacked: up.packed, upScales: up.scales, indices: ids, limit: limit > 0 ? limit : nil)
+                    upPacked: up.packed, upScales: up.scales, indices: ids,
+                    limit: limit > 0 ? limit : nil, slotFastest: slotFastest)
+            case .external:
+                preconditionFailure("JANGT half layer: the host runs gate/up and calls routedDown")
             }
             let y: MLXArray
             switch down {
             case .trellis(let projection, let signs):
                 let rotated = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: ids.flattened())
-                y = JANGTKernels.down(hr: rotated, h: hidden, indices: ids, weights: weights, projection: projection)
-                    .asType(input.dtype)
+                y = JANGTKernels.down(
+                    hr: rotated, h: hidden, indices: ids, weights: weights, projection: projection,
+                    slotFastest: slotFastest
+                ).asType(input.dtype)
             case .codebook(let kernel, _, let bank):
                 let prepared = kernel.inputRotation == .hadamard32
                     ? try rowRotation(hidden, outputDType: .float32) : hidden
                 y = try kernel.projectPreparedHidden(
                     prepared, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,
-                    indices: ids, scores: weights, outputDType: input.dtype)
+                    indices: ids, scores: weights, outputDType: input.dtype, slotFastest: slotFastest)
+            case .external:
+                preconditionFailure("JANGT half layer: the host runs down on routedHidden")
             }
             return y.reshaped(input.shape)
         } catch {
@@ -339,26 +426,73 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         let sortedIDs = take(flat, order).asType(.uint32)
         let tok = Self.sourceRows(order, routes: routes)
         let dtype = x.dtype
+        let plan = expertTilePlan(sortedIDs)
+        let (hidden, hiddenRotated) = try prefillHidden(x, sourceRows: tok, sortedIDs: sortedIDs, plan: plan)
+        let sortedOutput = try prefillDown(hidden, rotated: hiddenRotated, sortedIDs: sortedIDs, plan: plan,
+                                           dtype: dtype)
+        // Unsort, then the routing-weighted sum as one fp32 (1 x k) @ (k x D) batched matmul.
+        let restored = take(sortedOutput, argSort(order), axis: 0).reshaped(tokens, routes, hiddenSize)
+            .asType(.float32)
+        return matmul(weights.reshaped(tokens, 1, routes), restored).reshaped(tokens, hiddenSize)
+    }
+
+    /// The expert-aligned tile schedule shared by a layer's trellis and codebook groups.
+    private func expertTilePlan(_ sortedIDs: MLXArray) -> JANGTPrefillKernel.ExpertTilePlan? {
+        guard JANGTPrefillKernel.expertTilesEnabled else { return nil }
+        var experts: Int?
+        switch gateUp {
+        case .trellis(let gate, _, _): experts = gate.experts
+        case .codebook(_, _, let gate, _, _): experts = gate.packed.dim(0)
+        case .external: break
+        }
+        switch down {
+        case .trellis(let projection, _): experts = projection.experts
+        case .codebook(_, _, let bank): experts = bank.packed.dim(0)
+        case .external: break
+        }
+        return experts.map { JANGTPrefillKernel.expertTilePlan(sortedIndices: sortedIDs, experts: $0) }
+    }
+
+    /// Prefill gate/up over the expert-sorted pairs: (pairs, I) hidden and whether it is already H32-rotated for a
+    /// codebook down. When `separateGateUp` is true (e.g. ERNIE W4A8 prefill), gate and up run as separate
+    /// single-weight NAX passes to double GPU occupancy on cold DRAM, followed by `applyActivation` (or `activation`).
+    private func prefillHidden(_ x: MLXArray, sourceRows tok: MLXArray, sortedIDs: MLXArray,
+                               plan: JANGTPrefillKernel.ExpertTilePlan?, rotateForDown: Bool = true,
+                               separateGateUp: Bool = false,
+                               applyActivation: ((MLXArray, MLXArray) -> MLXArray)? = nil)
+        throws -> (MLXArray, Bool)
+    {
+        let dtype = x.dtype
         let downIsCodebook: Bool
         if case .codebook = down { downIsCodebook = true } else { downIsCodebook = false }
-        var plan: JANGTPrefillKernel.ExpertTilePlan?
-        if JANGTPrefillKernel.expertTilesEnabled {
-            var experts: Int?
-            if case .trellis(let gate, _, _) = gateUp { experts = gate.experts }
-            if case .trellis(let projection, _) = down { experts = projection.experts }
-            plan = experts.map { JANGTPrefillKernel.expertTilePlan(sortedIndices: sortedIDs, experts: $0) }
-        }
-
         var hidden: MLXArray
         var hiddenRotated = false
         switch gateUp {
         case .trellis(let gate, let up, let signs):
             // Narrow to the input dtype before gathering the k copies of each row (exact: an elementwise cast).
             let xr = take(JANGTKernels.rotateRows(x, signs: signs).asType(dtype), tok, axis: 0)
-            if gate.outlierColumns == 0 {
+            if separateGateUp {
+                let jtPlan = (gate.outlierColumns == 0 && sortedIDs.size >= 8192) ? nil : plan
+                var g = JANGTPrefillKernel.project(xr, gate, indices: sortedIDs, plan: jtPlan)
+                var u = JANGTPrefillKernel.project(xr, up, indices: sortedIDs, plan: jtPlan)
+                if gate.outlierColumns > 0 {
+                    let raw = take(x, tok, axis: 0)
+                    if let o = JANGTPrefillKernel.outliers(raw, gate, indices: sortedIDs) {
+                        g = (g.asType(.float32) + o).asType(dtype)
+                    }
+                    if let o = JANGTPrefillKernel.outliers(raw, up, indices: sortedIDs) {
+                        u = (u.asType(.float32) + o).asType(dtype)
+                    }
+                }
+                if let applyActivation {
+                    hidden = applyActivation(g, u)
+                } else {
+                    hidden = activation(gate: g.asType(.float32), up: u.asType(.float32), limit: limit).asType(dtype)
+                }
+            } else if gate.outlierColumns == 0 {
                 // One NAX pass over both weight tiles with the (clamped) SwiGLU epilogue; a JANGH down gets its
                 // input already Hadamard-32 rotated (the H32 store epilogue).
-                let rotate = downIsCodebook && intermediateSize % 32 == 0
+                let rotate = rotateForDown && downIsCodebook && intermediateSize % 32 == 0
                 hidden = JANGTPrefillKernel.project(xr, gate, up: up, indices: sortedIDs, limit: limit,
                                                     activation: activation, rotateOutput: rotate, plan: plan)
                 hiddenRotated = rotate
@@ -380,33 +514,252 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             let xs = take(try rowRotation(x, outputDType: dtype), tok, axis: 0)
             if let separate {
                 let g = try prefillKernel.projectSorted(
-                    xs, packed: gate.packed, scales: gate.scales, indices: sortedIDs).asType(.float32)
+                    xs, packed: gate.packed, scales: gate.scales, indices: sortedIDs, plan: plan).asType(.float32)
                 let u = try separate.upPrefill.projectSorted(
-                    xs, packed: up.packed, scales: up.scales, indices: sortedIDs).asType(.float32)
+                    xs, packed: up.packed, scales: up.scales, indices: sortedIDs, plan: plan).asType(.float32)
                 hidden = activation(gate: g, up: u, limit: limit)
+            } else if separateGateUp && gate.packed.dim(2) == up.packed.dim(2) {
+                let g = try prefillKernel.projectSorted(
+                    xs, packed: gate.packed, scales: gate.scales, indices: sortedIDs, plan: plan)
+                let u = try prefillKernel.projectSorted(
+                    xs, packed: up.packed, scales: up.scales, indices: sortedIDs, plan: plan)
+                if let applyActivation {
+                    hidden = applyActivation(g, u)
+                } else {
+                    hidden = activation(gate: g.asType(.float32), up: u.asType(.float32), limit: limit).asType(dtype)
+                }
             } else {
                 hidden = try prefillKernel.projectSorted(
                     xs, packed: gate.packed, scales: gate.scales, indices: sortedIDs,
-                    upPacked: up.packed, upScales: up.scales, limit: limit > 0 ? limit : nil)
+                    upPacked: up.packed, upScales: up.scales, limit: limit > 0 ? limit : nil, plan: plan)
             }
+        case .external:
+            preconditionFailure("JANGT half layer: the host runs gate/up")
         }
+        return (hidden, hiddenRotated)
+    }
 
-        let sortedOutput: MLXArray
+    /// Prefill down over the expert-sorted pairs: (pairs, D) outputs, still in sorted order and unweighted.
+    private func prefillDown(_ hidden: MLXArray, rotated hiddenRotated: Bool, sortedIDs: MLXArray,
+                             plan: JANGTPrefillKernel.ExpertTilePlan?, dtype: DType,
+                             floatTrellisOutput: Bool = false) throws -> MLXArray {
         switch down {
         case .trellis(let projection, let signs):
             let hr = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: sortedIDs).asType(dtype)
-            var y = JANGTPrefillKernel.project(hr, projection, indices: sortedIDs, plan: plan).asType(.float32)
+            var y = JANGTPrefillKernel.project(
+                hr, projection, indices: sortedIDs, plan: plan, floatOutput: floatTrellisOutput).asType(.float32)
             if let o = JANGTPrefillKernel.outliers(hidden, projection, indices: sortedIDs) { y = y + o }
-            sortedOutput = y
+            return y
         case .codebook(let kernel, let prefillKernel, let bank):
             let hr = hiddenRotated || kernel.inputRotation != .hadamard32
                 ? hidden : try rowRotation(hidden, outputDType: dtype)
-            sortedOutput = try prefillKernel.projectSorted(
-                hr, packed: bank.packed, scales: bank.scales, indices: sortedIDs)
+            return try prefillKernel.projectSorted(
+                hr, packed: bank.packed, scales: bank.scales, indices: sortedIDs, plan: plan)
+        case .external:
+            preconditionFailure("JANGT half layer: the host runs down")
         }
-        // Unsort, then the routing-weighted sum as one fp32 (1 x k) @ (k x D) batched matmul.
-        let restored = take(sortedOutput, argSort(order), axis: 0).reshaped(tokens, routes, hiddenSize)
-            .asType(.float32)
-        return matmul(weights.reshaped(tokens, 1, routes), restored).reshaped(tokens, hiddenSize)
+    }
+
+    /// Runs the W4A8 expert path with a single GPU routing plan across gate/up and down.
+    /// After SiTU, quantize in the raw basis and round each down output in the
+    /// activation dtype before combining original-order routes in FP32.
+    public func routedW4A8Prefill(
+        _ input: MLXArray, indices: MLXArray, scores: MLXArray,
+        roundActivations: (MLXArray) -> MLXArray,
+        applyActivation: ((MLXArray, MLXArray) -> MLXArray)? = nil
+    ) -> MLXArray? {
+        guard !Self.usesDecodeKernels(pairs: indices.size, dtype: input.dtype) else { return nil }
+        let tokens = input.size / hiddenSize
+        let routes = indices.dim(-1)
+        precondition(input.dim(-1) == hiddenSize && routes > 0
+            && indices.size == tokens * routes && scores.shape == indices.shape,
+            "JANGT W4A8 prefill routing does not match admitted geometry")
+        let x = input.reshaped(tokens, hiddenSize)
+        let flat = indices.flattened().asType(.uint32)
+        let order = argSort(flat)
+        let sortedIDs = take(flat, order)
+        let plan = expertTilePlan(sortedIDs)
+        do {
+            let (sortedHidden, _) = try prefillHidden(
+                roundActivations(x), sourceRows: Self.sourceRows(order, routes: routes),
+                sortedIDs: sortedIDs, plan: plan, rotateForDown: false,
+                separateGateUp: true, applyActivation: applyActivation)
+            let rounded = roundActivations(sortedHidden.asType(input.dtype))
+            let projected: MLXArray
+            if case .trellis = down {
+                projected = try prefillDown(
+                    rounded, rotated: false, sortedIDs: sortedIDs, plan: plan, dtype: input.dtype,
+                    floatTrellisOutput: true).asType(input.dtype)
+            } else {
+                projected = try prefillDown(
+                    rounded, rotated: false, sortedIDs: sortedIDs, plan: plan, dtype: input.dtype)
+            }
+            let restored = take(projected, argSort(order), axis: 0)
+                .reshaped(tokens, routes, hiddenSize).asType(.float32)
+            return matmul(scores.reshaped(tokens, 1, routes).asType(.float32), restored)
+                .reshaped(input.shape).asType(input.dtype)
+        } catch {
+            preconditionFailure("JANGT W4A8 prefill rejected admitted bank: \(error)")
+        }
+    }
+
+    /// Fast decode/verify W4A8 routed expert path (1...16 rows, row-invariant): fuses per-128 E4M3
+    /// activation rounding with H128/H32 rotation in a single dispatch, runs split-simdgroup gate+up
+    /// and parallel-slot weighted down (`p_sg=5` / `tpg=160` for 10 routes), and swaps grid `(y, z)`
+    /// (`slotFastest`) on multi-row verify (`T > 1`) for L2 locality while keeping exact per-slot BF16
+    /// rounding before the FP32 router-weighted sum in-kernel.
+    public func routedW4A8Decode(
+        _ input: MLXArray, indices: MLXArray, scores: MLXArray,
+        roundActivations: (MLXArray) -> MLXArray
+    ) -> MLXArray {
+        let routes = indices.dim(-1)
+        let x = input.reshaped(-1, hiddenSize)
+        let rows = x.dim(0)
+        let ids = indices.reshaped(-1, routes).asType(.uint32)
+        let weights = scores.reshaped(-1, routes).asType(.float32)
+        let slotFastest = rows > 1
+        do {
+            let hidden: MLXArray
+            switch gateUp {
+            case .trellis(let gate, let up, let signs):
+                let (xq, xr) = JANGTKernels.roundE4M3AndRot128(x, signs: signs)
+                hidden = JANGTKernels.gateUp(
+                    xr: xr, x: xq, indices: ids, gate: gate, up: up,
+                    limit: limit, activation: activation, outputDType: input.dtype,
+                    slotFastest: slotFastest)
+            case .codebook(let kernel, _, let gate, let up, nil):
+                let prepared = kernel.inputRotation == .hadamard32
+                    ? JANGTKernels.roundE4M3AndH32(x, outputDType: .float32)
+                    : roundActivations(x)
+                hidden = try kernel.activatePreparedInput(
+                    prepared, gatePacked: gate.packed, gateScales: gate.scales,
+                    upPacked: up.packed, upScales: up.scales, indices: ids,
+                    limit: limit > 0 ? limit : nil, slotFastest: slotFastest).asType(input.dtype)
+            case .codebook(_, _, let gate, let up, let separate?):
+                let xq = roundActivations(x)
+                let g = try separate.gateDecode.project(xq, packed: gate.packed, scales: gate.scales, indices: ids)
+                let u = try separate.upDecode.project(xq, packed: up.packed, scales: up.scales, indices: ids)
+                hidden = activation(gate: g, up: u, limit: limit).asType(input.dtype)
+            case .external:
+                preconditionFailure("JANGT half layer without a gate/up group")
+            }
+            let y: MLXArray
+            switch down {
+            case .trellis(let projection, let signs):
+                let (hq, hr) = JANGTKernels.roundE4M3AndRot128(hidden, signs: signs, rowExperts: ids.flattened())
+                y = JANGTKernels.down(
+                    hr: hr, h: hq, indices: ids, weights: weights, projection: projection,
+                    slotFastest: slotFastest, roundRouteToBFloat16: true).asType(input.dtype)
+            case .codebook(let kernel, _, let bank):
+                let prepared = kernel.inputRotation == .hadamard32
+                    ? JANGTKernels.roundE4M3AndH32(hidden, outputDType: .float32)
+                    : roundActivations(hidden).asType(.float32)
+                y = try kernel.projectPreparedHidden(
+                    prepared, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,
+                    indices: ids, scores: weights, outputDType: input.dtype,
+                    roundRouteToBFloat16: true, slotFastest: slotFastest)
+            case .external:
+                preconditionFailure("JANGT half layer without a down group")
+            }
+            return y.reshaped(input.shape)
+        } catch {
+            preconditionFailure("JANGT W4A8 decode rejected admitted bank: \(error)")
+        }
+    }
+
+    // MARK: - half layers (one group native, run by the host)
+
+    /// gate/up of a `gateUpOnly` half layer: `input` (R, D) any float dtype, `indices` (R, k) -> the activated hidden
+    /// (R * k, I) float32 in the raw basis, pair order (row-major (row, slot)), ready for the host's down projection.
+    /// Large bf16 / fp16 batches run the expert-sorted prefill tiles (the same crossover as `callRouted`).
+    public func routedHidden(
+        _ input: MLXArray, indices: MLXArray, usePrefillTiles: Bool = true
+    ) -> MLXArray {
+        precondition(input.ndim >= 2 && input.dim(-1) == hiddenSize && indices.dim(-1) > 0
+                     && indices.size / indices.dim(-1) == input.size / hiddenSize,
+                     "JANGT half-layer input does not match admitted architecture")
+        let routes = indices.dim(-1)
+        let x = input.reshaped(-1, hiddenSize)
+        let ids = indices.reshaped(-1, routes).asType(.uint32)
+        do {
+            if usePrefillTiles, !Self.usesDecodeKernels(pairs: ids.size, dtype: input.dtype) {
+                let flat = ids.flattened()
+                let order = argSort(flat)
+                let sortedIDs = take(flat, order).asType(.uint32)
+                let (hidden, _) = try prefillHidden(
+                    x, sourceRows: Self.sourceRows(order, routes: routes), sortedIDs: sortedIDs,
+                    plan: expertTilePlan(sortedIDs), rotateForDown: false)
+                return take(hidden.asType(.float32), argSort(order), axis: 0)
+            }
+            let slotFastest = x.dim(0) > 1
+            switch gateUp {
+            case .trellis(let gate, let up, let signs):
+                return JANGTKernels.gateUp(
+                    xr: JANGTKernels.rotateRows(x, signs: signs), x: x, indices: ids, gate: gate, up: up,
+                    limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
+            case .codebook(_, _, let gate, let up, let separate?):
+                let g = try separate.gateDecode.project(x, packed: gate.packed, scales: gate.scales, indices: ids)
+                let u = try separate.upDecode.project(x, packed: up.packed, scales: up.scales, indices: ids)
+                return activation(gate: g.asType(.float32), up: u.asType(.float32), limit: limit)
+            case .codebook(let kernel, _, let gate, let up, nil):
+                return try kernel.activatePreparedInput(
+                    kernel.prepareInputForFusedDecode(x), gatePacked: gate.packed, gateScales: gate.scales,
+                    upPacked: up.packed, upScales: up.scales, indices: ids,
+                    limit: limit > 0 ? limit : nil, slotFastest: slotFastest
+                ).asType(.float32)
+            case .external:
+                preconditionFailure("JANGT half layer without a gate/up group")
+            }
+        } catch {
+            preconditionFailure("JANGT routed execution rejected admitted bank: \(error)")
+        }
+    }
+
+    /// down of a `downOnly` half layer: `hidden` (R * k, I) the host's activated gate/up in pair order (raw basis,
+    /// any float dtype), `indices` / `scores` (R, k) -> the router-weighted sum (R, D) in `outputDType`, float32
+    /// accumulation. Large bf16 / fp16 batches run the expert-sorted prefill tiles.
+    public func routedDown(
+        _ hidden: MLXArray, indices: MLXArray, scores: MLXArray, outputDType: DType, usePrefillTiles: Bool = true
+    ) -> MLXArray {
+        let routes = indices.dim(-1)
+        let ids = indices.reshaped(-1, routes).asType(.uint32)
+        let weights = scores.reshaped(-1, routes).asType(.float32)
+        let tokens = ids.dim(0)
+        precondition(routes > 0 && hidden.ndim == 2 && hidden.dim(0) == tokens * routes
+                     && hidden.dim(1) == intermediateSize && scores.size == ids.size,
+                     "JANGT half-layer hidden does not match admitted architecture")
+        do {
+            if usePrefillTiles, !Self.usesDecodeKernels(pairs: ids.size, dtype: outputDType) {
+                let flat = ids.flattened()
+                let order = argSort(flat)
+                let sortedIDs = take(flat, order).asType(.uint32)
+                let sortedOutput = try prefillDown(
+                    take(hidden, order, axis: 0), rotated: false, sortedIDs: sortedIDs,
+                    plan: expertTilePlan(sortedIDs), dtype: outputDType)
+                let restored = take(sortedOutput, argSort(order), axis: 0).reshaped(tokens, routes, hiddenSize)
+                    .asType(.float32)
+                return matmul(weights.reshaped(tokens, 1, routes), restored).reshaped(tokens, hiddenSize)
+                    .asType(outputDType)
+            }
+            let slotFastest = tokens > 1
+            switch down {
+            case .trellis(let projection, let signs):
+                let rotated = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: ids.flattened())
+                return JANGTKernels.down(
+                    hr: rotated, h: hidden, indices: ids, weights: weights,
+                    projection: projection, slotFastest: slotFastest
+                ).asType(outputDType)
+            case .codebook(let kernel, _, let bank):
+                let prepared = kernel.inputRotation == .hadamard32
+                    ? try rowRotation(hidden, outputDType: .float32) : hidden
+                return try kernel.projectPreparedHidden(
+                    prepared, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,
+                    indices: ids, scores: weights, outputDType: outputDType, slotFastest: slotFastest)
+            case .external:
+                preconditionFailure("JANGT half layer without a down group")
+            }
+        } catch {
+            preconditionFailure("JANGT routed execution rejected admitted bank: \(error)")
+        }
     }
 }
